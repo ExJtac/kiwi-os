@@ -11,6 +11,28 @@ import tempfile
 import time
 
 
+def qemu_command(firmware_code, guest_vars, memory_mib, disk, serial="stdio"):
+    return [
+        "qemu-system-x86_64", "-machine", "q35,accel=tcg",
+        "-m", str(memory_mib), "-display", "none", "-serial", serial,
+        "-monitor", "none", "-nic", "none", "-no-reboot",
+        "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={firmware_code}",
+        "-drive", f"if=pflash,unit=1,format=raw,file={guest_vars}",
+        "-drive", f"if=none,id=efi-disk,format=raw,readonly=on,file={disk}",
+        "-device", "virtio-blk-pci,drive=efi-disk",
+    ]
+
+
+def terminate(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 def boot(image, firmware_code, firmware_vars, memory_mib):
     with tempfile.TemporaryDirectory(prefix="kiwi-boot-") as temporary:
         work = Path(temporary)
@@ -20,15 +42,7 @@ def boot(image, firmware_code, firmware_vars, memory_mib):
         shutil.copyfile(image, boot_dir / "BOOTX64.EFI")
         guest_vars = work / "vars.fd"
         shutil.copyfile(firmware_vars, guest_vars)
-        command = [
-            "qemu-system-x86_64", "-machine", "q35,accel=tcg",
-            "-m", str(memory_mib), "-display", "none", "-serial", "stdio",
-            "-monitor", "none", "-nic", "none", "-no-reboot",
-            "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={firmware_code}",
-            "-drive", f"if=pflash,unit=1,format=raw,file={guest_vars}",
-            "-drive", f"if=none,id=efi-disk,format=raw,readonly=on,file=fat:ro:{esp}",
-            "-device", "virtio-blk-pci,drive=efi-disk",
-        ]
+        command = qemu_command(firmware_code, guest_vars, memory_mib, f"fat:ro:{esp}")
         transcript = bytearray()
         with subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -51,13 +65,7 @@ def boot(image, firmware_code, firmware_vars, memory_mib):
                     if len(transcript) > 1_000_000:
                         raise RuntimeError("Kiwi boot exceeded the serial output limit")
             finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                terminate(process)
 
     markers = (
         b"Kiwi OS: loader started",

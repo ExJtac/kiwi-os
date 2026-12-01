@@ -1,8 +1,11 @@
 #![no_std]
 #![no_main]
 
+mod desktop;
+mod keyboard;
 mod serial;
 mod uefi;
+mod video;
 
 use core::arch::asm;
 use core::ffi::c_void;
@@ -13,6 +16,7 @@ use core::panic::PanicInfo;
 pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const c_void) -> usize {
     serial::init();
     serial::line("Kiwi OS: loader started");
+    let screen = unsafe { uefi::framebuffer(system_table) };
     // Firmware enters this image once and supplies a live handle and system table.
     let map = match unsafe { uefi::exit_boot_services(image, system_table) } {
         Ok(map) => map,
@@ -36,6 +40,9 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
     serial::decimal(pages);
     serial::line("");
     serial::line("Kiwi OS: kernel checkpoint reached");
+    if let Some(screen) = screen {
+        desktop::run(screen);
+    }
     halt()
 }
 
