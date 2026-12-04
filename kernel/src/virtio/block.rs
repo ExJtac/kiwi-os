@@ -6,10 +6,8 @@ use core::ptr::{copy_nonoverlapping, read_volatile, write_volatile};
 
 pub const SECTOR: usize = 512;
 const VIRTIO_BLK_F_RO: u32 = 1 << 5;
-#[cfg(feature = "section1-probe")]
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const REQUEST_READ: u32 = 0;
-#[cfg(feature = "section1-probe")]
 const REQUEST_WRITE: u32 = 1;
 const REQUEST_FLUSH: u32 = 4;
 
@@ -25,21 +23,14 @@ pub struct Block {
     queue: Queue,
     buffer: usize,
     sectors: u64,
-    #[cfg(feature = "section1-probe")]
     durable_writes: bool,
     working: bool,
 }
 
 impl Block {
     pub(super) fn initialize(device: Device) -> Option<Self> {
-        #[cfg(feature = "section1-probe")]
         let desired = VIRTIO_BLK_F_RO | VIRTIO_BLK_F_FLUSH;
-        #[cfg(not(feature = "section1-probe"))]
-        let desired = VIRTIO_BLK_F_RO;
         let features = device.prepare(desired)?;
-        #[cfg(not(feature = "section1-probe"))]
-        let _ = features;
-        #[cfg(feature = "section1-probe")]
         let durable_writes = features & desired == VIRTIO_BLK_F_FLUSH;
         let sectors = u64::from(device.config32(0)) | (u64::from(device.config32(4)) << 32);
         let Some((queue, buffer)) = Queue::install(&device, 0).zip(memory::allocate(1)) else {
@@ -52,10 +43,13 @@ impl Block {
             queue,
             buffer,
             sectors,
-            #[cfg(feature = "section1-probe")]
             durable_writes,
             working: true,
         })
+    }
+
+    pub fn writable(&self) -> bool {
+        self.durable_writes && self.working
     }
 
     pub fn capacity(&self) -> u64 {
@@ -68,7 +62,6 @@ impl Block {
         Ok(())
     }
 
-    #[cfg(feature = "section1-probe")]
     pub fn write(&mut self, sector: u64, bytes: &[u8; SECTOR]) -> Result<(), &'static str> {
         if !self.durable_writes {
             return Err("block device does not support durable writes");
@@ -76,7 +69,6 @@ impl Block {
         self.request(REQUEST_WRITE, sector, Some(bytes))
     }
 
-    #[cfg(feature = "section1-probe")]
     pub fn flush(&mut self) -> Result<(), &'static str> {
         if !self.durable_writes {
             return Err("block device does not support a durability barrier");

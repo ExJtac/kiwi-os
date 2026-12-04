@@ -18,11 +18,7 @@ pub struct Input {
 
 pub enum Event {
     Key(Key),
-    Pointer {
-        dx: i16,
-        dy: i16,
-        left_pressed: bool,
-    },
+    Pointer { dx: i16, dy: i16, left: bool },
 }
 
 impl Input {
@@ -40,26 +36,33 @@ impl Input {
     }
 
     pub fn poll(&mut self) -> Option<Event> {
-        let status = port::read8(STATE);
-        if status == 0xff || status & OUTPUT_FULL == 0 {
-            return None;
-        }
-        let data = port::read8(DATA);
-        if status & RECEIVE_ERROR != 0 {
-            if status & AUXILIARY != 0 {
-                self.mouse.received = 0;
+        for _ in 0..24 {
+            let status = port::read8(STATE);
+            if status == 0xff || status & OUTPUT_FULL == 0 {
+                break;
             }
-            return None;
-        }
-        if status & AUXILIARY != 0 {
-            if self.auxiliary_enabled {
-                self.mouse.decode(data)
+            let data = port::read8(DATA);
+            let auxiliary = status & AUXILIARY != 0;
+            if status & RECEIVE_ERROR != 0 {
+                if auxiliary {
+                    self.mouse.received = 0;
+                }
+                continue;
+            }
+            let event = if auxiliary {
+                if self.auxiliary_enabled {
+                    self.mouse.decode(data)
+                } else {
+                    None
+                }
             } else {
-                None
+                self.keyboard.decode(data).map(Event::Key)
+            };
+            if event.is_some() {
+                return event;
             }
-        } else {
-            self.keyboard.decode(data).map(Event::Key)
         }
+        None
     }
 }
 
@@ -90,18 +93,14 @@ impl Mouse {
         self.received = 0;
         let [flags, x, y] = self.packet;
         let left = flags & 1 != 0;
-        let left_pressed = left && !self.left_down;
+        let changed = left != self.left_down;
         self.left_down = left;
         if flags & 0xc0 != 0 {
-            return None;
+            return changed.then_some(Event::Pointer { dx: 0, dy: 0, left });
         }
         let dx = i16::from(x) - if flags & 0x10 != 0 { 256 } else { 0 };
         let dy = i16::from(y) - if flags & 0x20 != 0 { 256 } else { 0 };
-        Some(Event::Pointer {
-            dx,
-            dy: -dy,
-            left_pressed,
-        })
+        (dx != 0 || dy != 0 || changed).then_some(Event::Pointer { dx, dy: -dy, left })
     }
 }
 

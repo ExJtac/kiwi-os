@@ -15,6 +15,9 @@ DISK_BYTES = 80 * 1024 * 1024
 SECTOR_BYTES = 512
 START_SECTOR = 2048
 LAST_SECTOR = DISK_BYTES // SECTOR_BYTES - 34
+DATA_START = (DISK_BYTES - 4 * 1024 * 1024) // SECTOR_BYTES
+DATA_GUID = "d17f426a-3289-4fd7-98ea-d16b5ab93b07"
+FONT_LICENSE = ROOT / "kernel/assets/OFL-Inter.txt"
 ARCHIVE_NAME = "Kiwi-OS-0.2.0-x86_64-UEFI.zip"
 
 START = """Kiwi OS 0.2.0 • Graphical preview
@@ -33,9 +36,11 @@ Boot Kiwi
   on physical PCs are outside this preview's verification scope.
 
 In Kiwi
-  Press 1, 2, or 3 to switch between Overview, CAS-TX apps, and Privacy.
-  Use Left and Right to move between views, and Up and Down to select an app.
-  Press Enter on Overview to browse and Esc to return to Overview.
+  Press F2 to search apps. F3 opens Files, F4 opens Editor, and F5 opens
+  Terminal. F6 opens Settings, and F7 opens Quick settings. Alt+Tab switches
+  windows. F11 maximizes a window and Alt+F4 closes it.
+  Attach the disk read-write to let Ctrl+S save to its Kiwi data partition.
+  Keep the same disk image when rebooting so your files stay available.
 
 SHA256SUMS.txt contains the digest of the downloaded ZIP.
 """
@@ -123,13 +128,18 @@ def boot_disk(image, disk):
     partition_tool = which("sgdisk") or "/usr/sbin/sgdisk"
     if not Path(partition_tool).is_file():
         raise SystemExit("Install gdisk, which provides sgdisk, to package Kiwi.")
-    run(partition_tool, "--clear", f"--new=1:{START_SECTOR}:{LAST_SECTOR}",
-        "--typecode=1:ef00", "--change-name=1:Kiwi boot", str(disk))
+    run(partition_tool, "--clear", f"--new=1:{START_SECTOR}:{DATA_START - 1}",
+        "--typecode=1:ef00", "--change-name=1:Kiwi boot",
+        f"--new=2:{DATA_START}:{LAST_SECTOR}", f"--typecode=2:{DATA_GUID}",
+        "--change-name=2:Kiwi files", str(disk))
     partition = f"{disk}@@{START_SECTOR * SECTOR_BYTES}"
-    run("mformat", "-i", partition, "-F", "-T", str(LAST_SECTOR - START_SECTOR + 1), "::")
+    run("mformat", "-i", partition, "-F", "-T", str(DATA_START - START_SECTOR), "::")
     run("mmd", "-i", partition, "::/EFI")
     run("mmd", "-i", partition, "::/EFI/BOOT")
     run("mcopy", "-i", partition, str(image), "::/EFI/BOOT/BOOTX64.EFI")
+    with disk.open("r+b") as stream:
+        stream.seek(DATA_START * SECTOR_BYTES)
+        stream.write(b"KIWIFS01")
 
 
 def main():
@@ -152,6 +162,7 @@ def main():
             bundle.write(disk, disk.name)
             bundle.writestr("CAS-TX Apps.html", browser_catalog(entries))
             bundle.writestr("Start Here.txt", START)
+            bundle.write(FONT_LICENSE, "Font License.txt")
         with staged.open("rb") as source, archive.open("xb") as output:
             try:
                 copyfileobj(source, output)

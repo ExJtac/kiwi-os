@@ -11,14 +11,14 @@ import tempfile
 import time
 
 
-def qemu_command(firmware_code, guest_vars, memory_mib, disk, serial="stdio"):
+def qemu_command(firmware_code, guest_vars, memory_mib, disk, serial="stdio", *, writable=False):
     return [
         "qemu-system-x86_64", "-machine", "q35,accel=tcg",
         "-cpu", "qemu64", "-smp", "1", "-m", str(memory_mib), "-display", "none", "-serial", serial,
         "-monitor", "none", "-nic", "none", "-no-reboot",
         "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={firmware_code}",
         "-drive", f"if=pflash,unit=1,format=raw,file={guest_vars}",
-        "-drive", f"if=none,id=efi-disk,format=raw,readonly=on,file={disk}",
+        "-drive", f"if=none,id=efi-disk,format=raw,readonly={'off' if writable else 'on'},file={disk}",
         "-device", "virtio-blk-pci,drive=efi-disk,disable-modern=on",
     ]
 

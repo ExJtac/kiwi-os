@@ -60,24 +60,37 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
     serial::line("Kiwi OS: isolated processes passed timer preemption, IPC and fault recovery");
     x86::interrupts::enable();
     let mut devices = virtio::Devices::discover();
+    let mut data = None;
+    let mut ambiguous_volume = false;
     for block in devices.blocks.iter_mut().flatten() {
         match storage::Store::mount(block) {
             Ok(Some(mut store)) => {
-                if let Err(message) = store.validate() {
+                if let Err(message) = store.list() {
                     serial::write("Kiwi OS: data volume skipped: ");
                     serial::line(message);
                     continue;
                 }
                 serial::line("Kiwi OS: Kiwi data volume mounted");
-                #[cfg(feature = "section1-probe")]
-                if let Err(message) = probe::storage(&mut store) {
-                    fail(message);
+                if data.replace(store).is_some() {
+                    ambiguous_volume = true;
                 }
             }
             Ok(None) => {}
             Err(message) => {
                 serial::write("Kiwi OS: disk skipped: ");
                 serial::line(message);
+            }
+        }
+    }
+    if ambiguous_volume {
+        serial::line("Kiwi OS: more than one Kiwi data volume; storage is unavailable");
+        data = None;
+    }
+    #[cfg(feature = "section1-probe")]
+    if let Some(store) = data.as_mut() {
+        if store.writable() {
+            if let Err(message) = probe::storage(store) {
+                fail(message);
             }
         }
     }
@@ -96,7 +109,7 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
         serial::write("x");
         serial::decimal(height as u64);
         serial::line("");
-        desktop::run(screen);
+        desktop::run(screen, data);
     }
     serial::line("Kiwi OS: no framebuffer; serial diagnostics active");
     loop {

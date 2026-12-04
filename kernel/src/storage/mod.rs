@@ -5,7 +5,8 @@ use gpt::{crc, kiwi_partition, u32_at, u64_at};
 
 const FORMAT: &[u8; 8] = b"KIWIFS01";
 const FILE: &[u8; 8] = b"KIWIFILE";
-const FILES: u64 = 8;
+pub const MAX_FILES: usize = 8;
+const FILES: u64 = MAX_FILES as u64;
 const NAME_START: usize = 24;
 const NAME_END: usize = 56;
 pub const MAX_FILE_BYTES: usize = SECTOR - NAME_END;
@@ -36,24 +37,35 @@ impl<'a> Store<'a> {
         }))
     }
 
-    pub fn validate(&mut self) -> Result<(), &'static str> {
-        let mut names = [[0; NAME_END - NAME_START]; FILES as usize];
+    pub fn writable(&self) -> bool {
+        self.disk.writable()
+    }
+
+    pub fn list(&mut self) -> Result<[Option<FileInfo>; MAX_FILES], &'static str> {
+        let mut files = [None::<FileInfo>; MAX_FILES];
         let mut count = 0;
         for slot in 0..FILES {
             if let Some(record) = self.pair(slot)?.current {
-                let mut padded = [0; NAME_END - NAME_START];
-                padded[..record.name().len()].copy_from_slice(record.name());
-                if names[..count].contains(&padded) {
+                let mut name = [0; NAME_END - NAME_START];
+                name[..record.name().len()].copy_from_slice(record.name());
+                if files[..count]
+                    .iter()
+                    .flatten()
+                    .any(|file| file.name == name)
+                {
                     return Err("duplicate file name on disk");
                 }
-                names[count] = padded;
+                files[count] = Some(FileInfo {
+                    name,
+                    length: record.name().len(),
+                    size: record.contents().len(),
+                });
                 count += 1;
             }
         }
-        Ok(())
+        Ok(files)
     }
 
-    #[cfg(feature = "section1-probe")]
     pub fn read(
         &mut self,
         name: &str,
@@ -72,7 +84,6 @@ impl<'a> Store<'a> {
         Ok(None)
     }
 
-    #[cfg(feature = "section1-probe")]
     pub fn write(&mut self, name: &str, bytes: &[u8]) -> Result<(), &'static str> {
         validate_name(name.as_bytes())?;
         if bytes.len() > MAX_FILE_BYTES {
@@ -156,9 +167,21 @@ fn validate_name(name: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub struct FileInfo {
+    name: [u8; NAME_END - NAME_START],
+    length: usize,
+    pub size: usize,
+}
+
+impl FileInfo {
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.length]).unwrap()
+    }
+}
+
 struct Pair {
     current: Option<Record>,
-    #[cfg_attr(not(feature = "section1-probe"), allow(dead_code))]
     replacement: u64,
 }
 
@@ -200,7 +223,6 @@ impl Record {
         &self.0[NAME_START..NAME_START + usize::from(self.0[22])]
     }
 
-    #[cfg(feature = "section1-probe")]
     fn contents(&self) -> &[u8] {
         let size = usize::from(u16::from_le_bytes(self.0[20..22].try_into().unwrap()));
         &self.0[NAME_END..NAME_END + size]
