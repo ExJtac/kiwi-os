@@ -10,17 +10,35 @@ Attach **Kiwi-OS-x86_64.img** to a disposable x86-64 UEFI virtual machine. The Q
 
 The tagged graphical preview has keyboard input and a firmware-provided framebuffer. The source tree also contains the kernel and virtual hardware work described below.
 
+## Section 4 USB, NVMe, and dual boot preview
+
+The x86-64 reference build adds native PCIe NVMe storage and directly attached USB boot keyboards and mice on xHCI. The desktop uses the UEFI graphics framebuffer. Boot the raw USB installer image in a UEFI test machine and choose `P <drive number>` for read-only preflight. It reports the firmware architecture, Secure Boot state, graphics, USB and network protocols, and each visible drive's capacity, sector size and device path. Firmware protocol presence describes what the installer can see. Kiwi's runtime driver coverage is listed below.
+
+Choose a drive number for a blank-drive install. Choose `A <drive number>` to install alongside on a disk with matching, valid primary and backup GPT copies. Kiwi shows the existing partitions and the exact sectors it will use. It requires one already-unallocated, 512-byte-sector range containing only zeroes and two free GPT entries. The confirmation is `ALONGSIDE <drive number>`. Kiwi leaves other partitions and their EFI boot files in place, updates the backup GPT before the primary, and adds its own UEFI entry at the end of the existing boot order.
+
+Use `R <drive number>` from the same media to restore a missing Kiwi boot entry. It verifies the matching Kiwi EFI partition and asks for `REPAIR <drive number>`. If power is lost between GPT copies, the alongside installer refuses to continue until the copies agree. The hardware preview is for disposable test disks. Keep a separate backup and any encryption recovery keys before planning real hardware tests.
+
+| Configuration | Verified coverage |
+| --- | --- |
+| QEMU Q35 x86-64 with OVMF and 512 MiB RAM | Boot a GPT/FAT32 USB image through xHCI, install to a spare 512-byte-sector NVMe namespace, boot the desktop through GOP, use a USB keyboard and mouse, and verify NVMe writes after a cold boot |
+| Two NVMe disks in QEMU Q35 | Preflight and alongside installation on the selected drive with byte-for-byte preservation of the other drive |
+| Debian Linux EFI test image plus Kiwi on one QEMU NVMe disk | Both systems boot with the USB removed. The existing EFI partition, a LUKS2 partition, a Microsoft Basic Data test partition, and the prior UEFI entries are preserved |
+| QEMU Q35 with transitional VirtIO networking | The Section 1 ARP and UDP fixture runs on an isolated virtual link. The preflight does not start network traffic |
+| Physical UEFI PCs, Windows, BitLocker, and Windows hibernation | No validated models or configurations yet. The Microsoft Basic Data partition in the QEMU test is an opaque fixture |
+
+The installer does not resize partitions or modify an existing EFI partition. Native input currently covers directly attached boot-protocol devices. USB hubs, native 4 KiB NVMe sectors, unusual GPT layouts, and Secure Boot signed media are outside the preview profile. ARM64 offers the Section 3 blank-drive installer and QEMU boot checkpoint.
+
 ## Section 3 installer and virtual machines
 
 Choose the installer ISO to set up a new drive, or import the raw disk from the ready-to-run ZIP and boot immediately. Both use UEFI. The x86-64 build includes the Kiwi desktop and offline CAS-TX catalog. The native ARM64 build is a boot preview for QEMU's `virt` board and reports its firmware handoff and memory on the PL011 serial console.
 
 Boot the ISO with a new, zero-filled virtual disk of at least 80 MiB and 512-byte sectors. The installer excludes its own boot media. It shows drive size and firmware device path, checks the entire target for existing data, and lists both partitions and their sector ranges before asking you to type `INSTALL <drive number>`. Esc cancels. Use the VM's device list to map the firmware device path to a virtual disk if you attach several drives.
 
-The installer accepts a dedicated blank drive or a matching interrupted install. Existing partitions, unrecognized data, removable drives, and native 4 KiB-sector drives are refused. It writes a GPT, a FAT32 EFI boot partition, and a reference file volume. After installation, shut down, detach the ISO, and boot the same target disk. If power is lost, boot the same ISO again. Recovery validates the on-disk record and checks that existing writes match that install before it resumes. Recovery from a partially written sector can require a new scratch disk.
+The blank-drive mode accepts a dedicated blank drive or a matching interrupted install. Existing partitions, unrecognized data, removable drives, and native 4 KiB-sector drives are refused. It writes a GPT, a FAT32 EFI boot partition, and a reference file volume. After installation, shut down, detach the ISO, and boot the same target disk. If power is lost, boot the same ISO again. Recovery validates the on-disk record and checks that existing writes match that install before it resumes. Recovery from a partially written sector can require a new scratch disk.
 
 On x86-64 without a framebuffer, open the VM's serial console. Run `key-status` to check for a saved key. To enroll, type `enroll ` followed by the `ssh-ed25519` public-key line from your `.pub` file. The console saves the key to the writable Kiwi volume when explicitly requested. The saved key uses one of the eight entries on that volume. Remote SSH login and DHCP are future work.
 
-Validation covers QEMU guests with OVMF on x86-64 and AAVMF on ARM64. Direct Vultr custom-ISO boot, Parallels, installation alongside existing partitions, Secure Boot signing, and physical hardware have no validation in this milestone. The ARM64 preview reaches its native kernel checkpoint. Its desktop, runtime input, storage, and networking drivers are future work.
+Validation covers QEMU guests with OVMF on x86-64 and AAVMF on ARM64. Direct Vultr custom-ISO boot, Parallels, Secure Boot signing, and physical hardware remain unverified. The shared-disk QEMU checks are described in Section 4. The ARM64 preview reaches its native kernel checkpoint. Its desktop, runtime input, storage, and networking drivers are future work.
 
 ## Section 2 desktop source build
 
@@ -109,6 +127,19 @@ python3 -B tools/install_media.py "$kiwi_image" \
   --interrupt-fixture "$kiwi_build_dir/interruption-fixture.iso"
 python3 -B tests/install.py "$kiwi_build_dir/Kiwi-OS-x86_64-installer.iso" \
   --interrupt-iso "$kiwi_build_dir/interruption-fixture.iso"
+```
+
+To add the USB image, pass `--usb-output` to the same installer build. The x86-64 hardware test uses QEMU, OVMF, and disposable images. Its optional shared-disk test uses `virt-firmware` to inspect the test guest's variable store and a Linux unified kernel image whose init program prints `Kiwi test: Debian Linux userspace reached` and powers off. The optional encrypted fixture is a 32 MiB LUKS2 image. The interruption ISO must be built in the same command as the USB image.
+
+```sh
+python3 -B tools/install_media.py "$kiwi_image" \
+  --output "$kiwi_build_dir/Kiwi-OS-x86_64-install.iso" \
+  --usb-output "$kiwi_build_dir/Kiwi-OS-x86_64-USB.img" \
+  --interrupt-fixture "$kiwi_build_dir/shared-interruption-fixture.iso"
+python3 -B tests/physical.py "$kiwi_build_dir/Kiwi-OS-x86_64-USB.img"
+python3 -B tests/physical.py "$kiwi_build_dir/Kiwi-OS-x86_64-USB.img" \
+  --linux-efi "$linux_test_efi" --encrypted "$luks_test_image" \
+  --interrupt-iso "$kiwi_build_dir/shared-interruption-fixture.iso"
 ```
 
 Use the ARM64 UEFI Rust target, QEMU's ARM system emulator, and AAVMF to build and verify the native boot preview.

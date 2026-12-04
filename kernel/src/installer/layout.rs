@@ -8,7 +8,7 @@ const HEADER: usize = 48;
 const RECORD: usize = 8 + SECTOR;
 pub const JOURNAL_LBA: u64 = 128;
 const GPT_SECTORS: u64 = 32;
-const EFI: [u8; 16] = [
+pub const EFI: [u8; 16] = [
     0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
 ];
 const EMPTY: [u8; SECTOR] = [0; SECTOR];
@@ -190,7 +190,7 @@ impl Layout {
     }
 }
 
-fn entry(bytes: &mut [u8], kind: [u8; 16], id: [u8; 16], start: u64, end: u64, label: &str) {
+pub fn entry(bytes: &mut [u8], kind: [u8; 16], id: [u8; 16], start: u64, end: u64, label: &str) {
     bytes[..16].copy_from_slice(&kind);
     bytes[16..32].copy_from_slice(&id);
     put64(bytes, 32, start);
@@ -200,7 +200,7 @@ fn entry(bytes: &mut [u8], kind: [u8; 16], id: [u8; 16], start: u64, end: u64, l
     }
 }
 
-fn uuid(seed: u64, index: u64) -> [u8; 16] {
+pub fn uuid(seed: u64, index: u64) -> [u8; 16] {
     // GPT identifiers need distinct values, not cryptographic secrecy.
     fn mix(mut value: u64) -> u64 {
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -223,10 +223,10 @@ fn fill_header(header: &mut [u8], at: u64, other: u64, table: u64) {
     put32(header, 16, checksum);
 }
 
-fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+pub fn put32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+pub fn put64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }

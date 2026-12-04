@@ -9,12 +9,14 @@ mod input;
 mod keyboard;
 #[cfg(feature = "section1-probe")]
 mod net;
+mod nvme;
 #[cfg(feature = "section1-probe")]
 mod probe;
 mod process;
 mod serial;
 mod storage;
 mod uefi;
+mod usb;
 mod video;
 mod virtio;
 mod x86;
@@ -63,10 +65,22 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
     serial::line("Kiwi OS: isolated processes passed timer preemption, IPC and fault recovery");
     x86::interrupts::enable();
     let mut devices = virtio::Devices::discover();
+    let mut native_disks = nvme::discover();
     let mut data = None;
     let mut ambiguous_volume = false;
-    for block in devices.blocks.iter_mut().flatten() {
-        match storage::Store::mount(block) {
+    let disks = devices
+        .blocks
+        .iter_mut()
+        .flatten()
+        .map(|disk| disk as &mut dyn storage::Device)
+        .chain(
+            native_disks
+                .iter_mut()
+                .flatten()
+                .map(|disk| disk as &mut dyn storage::Device),
+        );
+    for disk in disks {
+        match storage::Store::mount(disk) {
             Ok(Some(mut store)) => {
                 if let Err(message) = store.list() {
                     serial::write("Kiwi OS: data volume skipped: ");

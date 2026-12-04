@@ -11,6 +11,10 @@ const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
+const UNCACHED: u64 = (1 << 3) | (1 << 4);
+const MMIO_WINDOW: usize = 1 << 38;
+const MMIO_REGION: usize = 2 * 1024 * 1024;
+const MMIO_PDPT: usize = MMIO_WINDOW >> 30;
 const NO_EXECUTE: u64 = 1 << 63;
 pub const USER_ENTRY: u64 = 1 << 39;
 pub const USER_STACK: u64 = USER_ENTRY + (3 * PAGE) as u64;
@@ -19,6 +23,7 @@ const APP_FRAMES: usize = 6;
 static mut FREE: [u64; FRAME_COUNT / 64] = [0; FRAME_COUNT / 64];
 static mut KERNEL_ROOT: usize = 0;
 static mut KERNEL_DIRECTORY: usize = 0;
+static mut MMIO_USED: usize = 0;
 
 pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
     // The reference CPU provides four-level paging and NX. Reject other boot
@@ -111,6 +116,42 @@ pub fn allocate(count: usize) -> Option<usize> {
 pub unsafe fn release(base: usize, count: usize) {
     for index in base / PAGE..base / PAGE + count {
         unsafe { set_free(index, true) };
+    }
+}
+
+/// Map a firmware-assigned register aperture in a supervisor-only, uncached
+/// region independent of the 4 GiB identity map used for DMA and RAM.
+pub fn map_mmio(physical: u64, bytes: usize) -> Option<usize> {
+    let offset = physical as usize & (PAGE - 1);
+    let pages = bytes.checked_add(offset)?.div_ceil(PAGE);
+    let page_address = physical & !(PAGE as u64 - 1);
+    let end = page_address.checked_add((pages * PAGE) as u64)?;
+    let physical_bits = unsafe { __cpuid(0x8000_0008) }.eax & 0xff;
+    if bytes == 0
+        || pages > 512
+        || !(32..=52).contains(&physical_bits)
+        || end > 1u64 << physical_bits
+    {
+        return None;
+    }
+    unsafe {
+        let directory = table(KERNEL_DIRECTORY);
+        if directory[MMIO_PDPT] == 0 {
+            directory[MMIO_PDPT] = entry(allocate(1)?, PRESENT | WRITE);
+        }
+        let mappings = table((directory[MMIO_PDPT] & !0xfff) as usize);
+        let region = MMIO_USED;
+        if region >= mappings.len() {
+            return None;
+        }
+        let page_table = allocate(1)?;
+        for page in 0..pages {
+            table(page_table)[page] =
+                page_address + (page * PAGE) as u64 | PRESENT | WRITE | UNCACHED | NO_EXECUTE;
+        }
+        mappings[region] = entry(page_table, PRESENT | WRITE);
+        MMIO_USED = region + 1;
+        Some(MMIO_WINDOW + region * MMIO_REGION + offset)
     }
 }
 

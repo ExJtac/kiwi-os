@@ -12,6 +12,13 @@ pub type Handle = *mut c_void;
 #[repr(C)]
 pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 
+pub const GRAPHICS_OUTPUT: Guid = Guid(
+    0x9042a9de,
+    0x23dc,
+    0x4a38,
+    [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+);
+
 #[repr(C)]
 pub struct TableHeader {
     signature: u64,
@@ -40,6 +47,17 @@ pub struct SystemTable {
 pub struct RuntimeServices {
     header: TableHeader,
     pub get_time: unsafe extern "efiapi" fn(*mut Time, *mut c_void) -> usize,
+    time_and_virtual_map: [usize; 5],
+    pub get_variable: unsafe extern "efiapi" fn(
+        *const u16,
+        *const Guid,
+        *mut u32,
+        *mut usize,
+        *mut c_void,
+    ) -> usize,
+    get_next_variable_name: usize,
+    pub set_variable:
+        unsafe extern "efiapi" fn(*const u16, *const Guid, u32, usize, *const c_void) -> usize,
 }
 
 #[repr(C)]
@@ -93,6 +111,8 @@ pub struct BootServices {
 const _: () = {
     assert!(size_of::<Guid>() == 16);
     assert!(offset_of!(SystemTable, boot_services) == 96);
+    assert!(offset_of!(RuntimeServices, get_variable) == 72);
+    assert!(offset_of!(RuntimeServices, set_variable) == 88);
     assert!(offset_of!(BootServices, get_memory_map) == 56);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);

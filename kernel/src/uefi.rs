@@ -1,15 +1,8 @@
 //! Select a directly addressable UEFI graphics mode for Kiwi's desktop.
-use crate::firmware::{Guid, SystemTable, EFI_SUCCESS};
+use crate::firmware::{SystemTable, EFI_SUCCESS, GRAPHICS_OUTPUT};
 use crate::video::{FrameBuffer, PixelOrder};
 use core::ffi::c_void;
 use core::mem::size_of;
-
-const GRAPHICS_OUTPUT: Guid = Guid(
-    0x9042a9de,
-    0x23dc,
-    0x4a38,
-    [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
-);
 
 #[repr(C)]
 struct GraphicsInfo {
@@ -78,7 +71,7 @@ pub unsafe fn framebuffer(table: *const c_void) -> Option<FrameBuffer> {
         if size >= size_of::<GraphicsInfo>() {
             if let Some(candidate) = unsafe { info.as_ref() } {
                 if (candidate.width, candidate.height) == preferred_size
-                    && candidate.pixel_format <= 1
+                    && output_order(candidate).is_some()
                 {
                     preferred = Some(index);
                 }
@@ -103,11 +96,7 @@ pub unsafe fn framebuffer(table: *const c_void) -> Option<FrameBuffer> {
         return None;
     }
     let info = unsafe { mode.info.as_ref() }?;
-    let order = match info.pixel_format {
-        0 => PixelOrder::Rgb,
-        1 => PixelOrder::Bgr,
-        _ => return None,
-    };
+    let order = output_order(info)?;
     FrameBuffer::new(
         mode.base as usize,
         mode.framebuffer_size,
@@ -116,4 +105,16 @@ pub unsafe fn framebuffer(table: *const c_void) -> Option<FrameBuffer> {
         info.stride as usize,
         order,
     )
+}
+
+fn output_order(info: &GraphicsInfo) -> Option<PixelOrder> {
+    match (info.pixel_format, info.masks) {
+        (0, _) | (2, [0x0000_00ff, 0x0000_ff00, 0x00ff_0000, 0 | 0xff00_0000]) => {
+            Some(PixelOrder::Rgb)
+        }
+        (1, _) | (2, [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0 | 0xff00_0000]) => {
+            Some(PixelOrder::Bgr)
+        }
+        _ => None,
+    }
 }

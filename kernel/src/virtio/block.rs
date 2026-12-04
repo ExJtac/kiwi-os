@@ -1,10 +1,9 @@
 //! VirtIO block I/O in 512-byte sectors. Writes require a negotiated device
 //! flush so the filesystem can commit after the backing store is durable.
 use super::{Device, Queue};
-use crate::x86::memory;
+use crate::{disk::SECTOR, storage, x86::memory};
 use core::ptr::{copy_nonoverlapping, read_volatile, write_volatile};
 
-pub const SECTOR: usize = 512;
 const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const REQUEST_READ: u32 = 0;
@@ -46,34 +45,6 @@ impl Block {
             durable_writes,
             working: true,
         })
-    }
-
-    pub fn writable(&self) -> bool {
-        self.durable_writes && self.working
-    }
-
-    pub fn capacity(&self) -> u64 {
-        self.sectors
-    }
-
-    pub fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), &'static str> {
-        self.request(REQUEST_READ, sector, None)?;
-        unsafe { copy_nonoverlapping((self.buffer + 32) as *const u8, out.as_mut_ptr(), SECTOR) };
-        Ok(())
-    }
-
-    pub fn write(&mut self, sector: u64, bytes: &[u8; SECTOR]) -> Result<(), &'static str> {
-        if !self.durable_writes {
-            return Err("block device does not support durable writes");
-        }
-        self.request(REQUEST_WRITE, sector, Some(bytes))
-    }
-
-    pub fn flush(&mut self) -> Result<(), &'static str> {
-        if !self.durable_writes {
-            return Err("block device does not support a durability barrier");
-        }
-        self.request(REQUEST_FLUSH, 0, None)
     }
 
     fn request(
@@ -130,5 +101,35 @@ impl Block {
                 Err("VirtIO block request did not complete successfully")
             }
         }
+    }
+}
+
+impl storage::Device for Block {
+    fn writable(&self) -> bool {
+        self.durable_writes && self.working
+    }
+
+    fn capacity(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), &'static str> {
+        self.request(REQUEST_READ, sector, None)?;
+        unsafe { copy_nonoverlapping((self.buffer + 32) as *const u8, out.as_mut_ptr(), SECTOR) };
+        Ok(())
+    }
+
+    fn write(&mut self, sector: u64, bytes: &[u8; SECTOR]) -> Result<(), &'static str> {
+        if !self.durable_writes {
+            return Err("block device does not support durable writes");
+        }
+        self.request(REQUEST_WRITE, sector, Some(bytes))
+    }
+
+    fn flush(&mut self) -> Result<(), &'static str> {
+        if !self.durable_writes {
+            return Err("block device does not support a durability barrier");
+        }
+        self.request(REQUEST_FLUSH, 0, None)
     }
 }

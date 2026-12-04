@@ -4,7 +4,7 @@
 pub mod block;
 pub mod net;
 
-use crate::x86::{interrupts, memory, port};
+use crate::x86::{interrupts, memory, pci::Function, port};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
@@ -16,21 +16,6 @@ const FAILED: u8 = 128;
 const NEXT: u16 = 1;
 const DEVICE_WRITES: u16 = 2;
 const MAX_QUEUE_SIZE: u16 = 1024;
-
-#[derive(Clone, Copy)]
-struct Pci(u32);
-
-impl Pci {
-    fn read(self, offset: u8) -> u32 {
-        port::write32(0xcf8, self.0 | u32::from(offset & !3));
-        port::read32(0xcfc)
-    }
-
-    fn enable_dma(self) {
-        let command = self.read(4) as u16;
-        port::write16(0xcfc, command | 0x405);
-    }
-}
 
 pub struct Devices {
     pub blocks: [Option<block::Block>; 4],
@@ -45,7 +30,7 @@ impl Devices {
         };
         for slot in 0..32 {
             for function in 0..8 {
-                let pci = Pci(0x8000_0000 | (slot << 11) | (function << 8));
+                let pci = Function::address(0, slot, function);
                 let id = pci.read(0);
                 if id & 0xffff != LEGACY_VENDOR {
                     continue;
@@ -60,12 +45,12 @@ impl Devices {
                 match id >> 16 {
                     0x1001 => {
                         if let Some(slot) = devices.blocks.iter_mut().find(|slot| slot.is_none()) {
-                            pci.enable_dma();
+                            pci.enable_io_dma();
                             *slot = block::Block::initialize(device);
                         }
                     }
                     0x1000 if devices.network.is_none() => {
-                        pci.enable_dma();
+                        pci.enable_io_dma();
                         devices.network = net::Network::initialize(device);
                     }
                     _ => {}

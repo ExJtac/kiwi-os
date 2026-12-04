@@ -1,8 +1,15 @@
 mod gpt;
 
-use crate::disk::{crc, u32_at, u64_at};
-use crate::virtio::block::{Block, SECTOR};
+use crate::disk::{crc, u32_at, u64_at, SECTOR};
 use gpt::kiwi_partition;
+
+pub trait Device {
+    fn writable(&self) -> bool;
+    fn capacity(&self) -> u64;
+    fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), &'static str>;
+    fn write(&mut self, sector: u64, data: &[u8; SECTOR]) -> Result<(), &'static str>;
+    fn flush(&mut self) -> Result<(), &'static str>;
+}
 
 const FORMAT: &[u8; 8] = b"KIWIFS01";
 const FILE: &[u8; 8] = b"KIWIFILE";
@@ -15,12 +22,12 @@ pub const MAX_FILE_BYTES: usize = SECTOR - NAME_END;
 /// Fixed-size, single-writer filesystem. Each named file has two sectors.
 /// The old sector stays intact until a replacement has been flushed.
 pub struct Store<'a> {
-    disk: &'a mut Block,
+    disk: &'a mut dyn Device,
     first: u64,
 }
 
 impl<'a> Store<'a> {
-    pub fn mount(disk: &'a mut Block) -> Result<Option<Self>, &'static str> {
+    pub fn mount(disk: &'a mut dyn Device) -> Result<Option<Self>, &'static str> {
         let Some(extent) = kiwi_partition(disk)? else {
             return Ok(None);
         };

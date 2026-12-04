@@ -99,9 +99,6 @@ pub fn run(screen: FrameBuffer, data: Option<Store<'_>>) -> ! {
     };
     let mut input = Input::new();
     let pointer = input.has_pointer();
-    if pointer {
-        serial::line("Kiwi OS: PS/2 mouse ready");
-    }
     desktop.draw(&mut canvas, pointer, 0);
     serial::line("Kiwi OS: graphical desktop ready");
     serial::line("Kiwi OS: view home");

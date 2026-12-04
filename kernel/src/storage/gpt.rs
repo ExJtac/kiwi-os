@@ -1,8 +1,7 @@
 //! Bounded GPT reader for 512-byte-sector disks. Validate both CRCs and the
 //! entire primary table before returning the extent of the Kiwi data volume.
-use crate::virtio::block::{Block, SECTOR};
-
-use crate::disk::{crc, u32_at, u64_at, Crc, KIWI_DATA};
+use super::Device;
+use crate::disk::{crc, u32_at, u64_at, Crc, KIWI_DATA, SECTOR};
 const ENTRY_SIZE: usize = 128;
 const MAX_ENTRIES: usize = 128;
 
@@ -12,7 +11,7 @@ pub struct Extent {
     pub last: u64,
 }
 
-pub fn kiwi_partition(disk: &mut Block) -> Result<Option<Extent>, &'static str> {
+pub fn kiwi_partition(disk: &mut dyn Device) -> Result<Option<Extent>, &'static str> {
     let capacity = disk.capacity();
     if capacity < 6 {
         return Ok(None);

@@ -211,6 +211,10 @@ impl<'a> Targets<'a> {
         })
     }
 
+    pub fn source_bus(&self) -> &'static str {
+        bus(self.source)
+    }
+
     pub fn list(&self) -> impl Iterator<Item = Target<'_>> {
         (0..self.length).filter_map(|index| {
             let handle = unsafe { *self.pointer.add(index) };
@@ -257,13 +261,18 @@ pub struct Target<'a> {
 }
 
 impl Target<'_> {
-    pub fn supported(self) -> bool {
-        !self.read_only
-            && !self.removable
-            && self.sector == SECTOR as u32
+    pub fn readable(self) -> bool {
+        self.sector == SECTOR as u32
             && self.alignment <= 4096
             && (self.alignment <= 1 || self.alignment.is_power_of_two())
-            && self.last < u64::from(u32::MAX)
+    }
+
+    pub fn supported(self) -> bool {
+        self.readable() && !self.read_only && !self.removable && self.last < u64::from(u32::MAX)
+    }
+
+    pub fn bus(self) -> &'static str {
+        bus(self.path)
     }
 
     pub fn seed(self, system: &SystemTable, boot: &BootServices) -> u64 {
@@ -289,9 +298,8 @@ impl Target<'_> {
 
     fn check(self, lba: u64, bytes: usize) -> Result<(), &'static str> {
         let media = unsafe { (*self.io).media.as_ref() }.ok_or("drive disappeared")?;
-        if !self.supported()
+        if !self.readable()
             || media.present == 0
-            || media.read_only != 0
             || media.id != self.id
             || media.last != self.last
             || media.sector != self.sector
@@ -322,6 +330,7 @@ impl Target<'_> {
 
     pub fn write(self, lba: u64, source: &[u8]) -> Result<(), &'static str> {
         self.check(lba, source.len())?;
+        self.writable()?;
         let status =
             unsafe { ((*self.io).write)(self.io, self.id, lba, source.len(), source.as_ptr()) };
         status_result(status, "firmware could not write the drive")
@@ -329,8 +338,17 @@ impl Target<'_> {
 
     pub fn flush(self) -> Result<(), &'static str> {
         self.check(0, SECTOR)?;
+        self.writable()?;
         let status = unsafe { ((*self.io).flush)(self.io) };
         status_result(status, "firmware could not flush the drive")
+    }
+    fn writable(self) -> Result<(), &'static str> {
+        let media = unsafe { (*self.io).media.as_ref() }.ok_or("drive disappeared")?;
+        if !self.supported() || media.read_only != 0 || media.removable != 0 || media.partition != 0
+        {
+            return Err("drive is no longer writable");
+        }
+        Ok(())
     }
 }
 
@@ -368,4 +386,76 @@ fn status_result(status: usize, message: &'static str) -> Result<(), &'static st
     } else {
         Err(message)
     }
+}
+
+fn bus(mut path: &[u8]) -> &'static str {
+    let mut bus = "firmware block device";
+    while !path.is_empty() {
+        let len = u16::from_le_bytes([path[2], path[3]]) as usize;
+        bus = match (path[0], path[1]) {
+            (3, 5 | 15 | 16) => "USB",
+            (3, 0x12) => "SATA",
+            (3, 0x17) => "NVMe",
+            (3, 2) => "SCSI",
+            _ => bus,
+        };
+        path = &path[len..];
+    }
+    bus
+}
+
+pub struct Capabilities {
+    gop: bool,
+    usb: bool,
+    network: bool,
+}
+
+impl Capabilities {
+    pub fn read(boot: &BootServices) -> Self {
+        Self {
+            gop: has_protocol(boot, crate::firmware::GRAPHICS_OUTPUT),
+            usb: has_protocol(
+                boot,
+                Guid(
+                    0x2b2f68d6,
+                    0x0cd2,
+                    0x44cf,
+                    [0x8e, 0x8b, 0xbb, 0xa2, 0x0b, 0x1b, 0x5b, 0x75],
+                ),
+            ),
+            network: has_protocol(
+                boot,
+                Guid(
+                    0xa19832b9,
+                    0xac25,
+                    0x11d3,
+                    [0x9a, 0x2d, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
+                ),
+            ),
+        }
+    }
+}
+
+impl fmt::Display for Capabilities {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn present(value: bool) -> &'static str {
+            if value {
+                "present"
+            } else {
+                "unavailable"
+            }
+        }
+        write!(
+            out,
+            "graphics {}; USB {}; network {}",
+            present(self.gop),
+            present(self.usb),
+            present(self.network)
+        )
+    }
+}
+
+fn has_protocol(boot: &BootServices, guid: Guid) -> bool {
+    let mut output = ptr::null_mut();
+    unsafe { (boot.locate_protocol)(&guid, ptr::null_mut(), &mut output) == 0 && !output.is_null() }
 }

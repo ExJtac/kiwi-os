@@ -1,7 +1,10 @@
 //! The Q35 i8042 controller supplies translated keyboard scan codes and
 //! three-byte PS/2 mouse packets. One reader owns and demultiplexes the FIFO.
 use crate::keyboard::{Key, Keyboard};
-use crate::x86::{interrupts, port};
+use crate::{
+    usb::Usb,
+    x86::{interrupts, port},
+};
 
 const DATA: u16 = 0x60;
 const STATE: u16 = 0x64;
@@ -11,6 +14,7 @@ const INPUT_FULL: u8 = 2;
 const RECEIVE_ERROR: u8 = 0xc0;
 
 pub struct Input {
+    usb: Usb,
     keyboard: Keyboard,
     mouse: Mouse,
     auxiliary_enabled: bool,
@@ -23,8 +27,13 @@ pub enum Event {
 
 impl Input {
     pub fn new() -> Self {
-        let auxiliary_enabled = initialize_mouse();
+        let usb = Usb::discover();
+        let auxiliary_enabled = !usb.mouse() && initialize_mouse();
+        if auxiliary_enabled {
+            crate::serial::line("Kiwi OS: PS/2 mouse ready");
+        }
         Self {
+            usb,
             keyboard: Keyboard::new(),
             mouse: Mouse::new(),
             auxiliary_enabled,
@@ -32,10 +41,13 @@ impl Input {
     }
 
     pub fn has_pointer(&self) -> bool {
-        self.auxiliary_enabled
+        self.auxiliary_enabled || self.usb.mouse()
     }
 
     pub fn poll(&mut self) -> Option<Event> {
+        if let Some(event) = self.usb.poll() {
+            return Some(event);
+        }
         for _ in 0..24 {
             let status = port::read8(STATE);
             if status == 0xff || status & OUTPUT_FULL == 0 {
@@ -55,6 +67,8 @@ impl Input {
                 } else {
                     None
                 }
+            } else if self.usb.keyboard() {
+                None
             } else {
                 self.keyboard.decode(data).map(Event::Key)
             };
