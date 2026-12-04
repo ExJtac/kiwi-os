@@ -1,0 +1,251 @@
+//! Small single-core scheduler. A process owns its address space, CPU state,
+//! and one bounded mailbox. The initial raw-image ABI uses one code page,
+//! one stack page, and register-only system calls through interrupt 0x80.
+use crate::x86::{
+    interrupts::{self, FloatingPoint, Frame},
+    memory::{self, AddressSpace, USER_ENTRY, USER_STACK},
+};
+use core::arch::global_asm;
+
+const CAPACITY: usize = 4;
+const YIELD: u64 = 0;
+const SEND: u64 = 1;
+const RECEIVE: u64 = 2;
+const EXIT: u64 = 3;
+
+static mut ACTIVE: *mut Scheduler = core::ptr::null_mut();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Runnable,
+    Exited(u64),
+    Fault { vector: u64, error: u64 },
+}
+
+struct Task {
+    space: AddressSpace,
+    frame: Frame,
+    fp: FloatingPoint,
+    status: Status,
+    inbox: Option<(usize, u64)>,
+}
+
+struct Scheduler {
+    tasks: [Option<Task>; CAPACITY],
+    running: usize,
+    preemptions: u64,
+}
+
+impl Scheduler {
+    fn new() -> Self {
+        Self {
+            tasks: [const { None }; CAPACITY],
+            running: 0,
+            preemptions: 0,
+        }
+    }
+
+    fn spawn(&mut self, image: &[u8]) -> Option<usize> {
+        let id = self.tasks.iter().position(Option::is_none)?;
+        self.tasks[id] = Some(Task {
+            space: AddressSpace::new(image)?,
+            frame: Frame::user(USER_ENTRY, USER_STACK),
+            fp: FloatingPoint::new(),
+            status: Status::Runnable,
+            inbox: None,
+        });
+        Some(id)
+    }
+
+    fn next(&self, from: usize) -> Option<usize> {
+        (1..=CAPACITY)
+            .map(|offset| (from + offset) % CAPACITY)
+            .find(|&id| {
+                self.tasks[id]
+                    .as_ref()
+                    .is_some_and(|task| task.status == Status::Runnable)
+            })
+    }
+
+    fn run(&mut self) {
+        interrupts::disable();
+        let Some(first) = self.next(CAPACITY - 1) else {
+            return;
+        };
+        self.running = first;
+        // The kernel stack is suspended while this pointer is live. Only
+        // interrupt gates enter the scheduler, with interrupts masked.
+        unsafe { ACTIVE = self };
+        let task = self.tasks[first].as_ref().unwrap();
+        unsafe {
+            memory::activate(task.space.root());
+            interrupts::kiwi_run_user(&task.frame, &task.fp);
+            ACTIVE = core::ptr::null_mut();
+        }
+    }
+
+    fn event(&mut self, frame: &mut Frame, fp: &mut FloatingPoint) -> bool {
+        let id = self.running;
+        match frame.vector {
+            interrupts::CLOCK => {
+                self.preemptions += 1;
+            }
+            interrupts::SYSCALL => {
+                if !self.syscall(id, frame) {
+                    return true;
+                }
+            }
+            vector => {
+                self.tasks[id].as_mut().unwrap().status = Status::Fault {
+                    vector,
+                    error: frame.error,
+                };
+            }
+        }
+        let old = self.tasks[id].as_mut().unwrap();
+        old.frame = *frame;
+        old.fp = *fp;
+        let Some(next) = self.next(id) else {
+            unsafe { memory::restore_kernel() };
+            return false;
+        };
+        self.running = next;
+        let task = self.tasks[next].as_ref().unwrap();
+        *frame = task.frame;
+        *fp = task.fp;
+        if id != next {
+            unsafe { memory::activate(task.space.root()) };
+        }
+        true
+    }
+
+    /// Return true when the caller gives up its time slice.
+    fn syscall(&mut self, sender: usize, frame: &mut Frame) -> bool {
+        match frame.rax {
+            YIELD => {
+                frame.rax = 0;
+                true
+            }
+            SEND => {
+                let recipient = frame.rdi as usize;
+                let target = self.tasks.get_mut(recipient).and_then(Option::as_mut);
+                let delivered = target.is_some_and(|target| {
+                    if target.status != Status::Runnable || target.inbox.is_some() {
+                        return false;
+                    }
+                    target.inbox = Some((sender, frame.rsi));
+                    true
+                });
+                frame.rax = u64::from(delivered);
+                false
+            }
+            RECEIVE => {
+                let message = self.tasks[sender].as_mut().unwrap().inbox.take();
+                frame.rdx = u64::from(message.is_some());
+                if let Some((from, value)) = message {
+                    frame.rdi = from as u64;
+                    frame.rax = value;
+                }
+                false
+            }
+            EXIT => {
+                self.tasks[sender].as_mut().unwrap().status = Status::Exited(frame.rdi);
+                true
+            }
+            _ => {
+                frame.rax = u64::MAX;
+                false
+            }
+        }
+    }
+}
+
+pub fn dispatch(frame: &mut Frame, fp: &mut FloatingPoint) -> bool {
+    let scheduler = unsafe { ACTIVE.as_mut() }.expect("user interrupt without an active scheduler");
+    scheduler.event(frame, fp)
+}
+
+// These tiny reference programs exercise the same ABI as future native
+// applications. The receiving process cannot progress until timer preemption.
+global_asm!(
+    ".text",
+    ".globl kiwi_receiver, kiwi_receiver_end, kiwi_sender, kiwi_sender_end",
+    "kiwi_receiver:",
+    "mov qword ptr [rsp - 8], 117",
+    "1:",
+    "mov eax, 2",
+    "int 0x80",
+    "test rdx, rdx",
+    "jz 1b",
+    "cmp rdi, 1",
+    "jne 2f",
+    "cmp rax, 42",
+    "jne 2f",
+    "cmp qword ptr [rsp - 8], 117",
+    "jne 2f",
+    "mov edi, 23",
+    "jmp 3f",
+    "2:",
+    "mov edi, 1",
+    "3:",
+    "mov eax, 3",
+    "int 0x80",
+    "ud2",
+    "kiwi_receiver_end:",
+    "kiwi_sender:",
+    "cmp qword ptr [rsp - 8], 0",
+    "jne 4f",
+    "xor edi, edi",
+    "mov esi, 42",
+    "mov eax, 1",
+    "int 0x80",
+    "cmp rax, 1",
+    "jne 4f",
+    "mov eax, 0x100000",
+    "mov al, [rax]",
+    "4:",
+    "mov edi, 2",
+    "mov eax, 3",
+    "int 0x80",
+    "ud2",
+    "kiwi_sender_end:",
+);
+extern "C" {
+    static kiwi_receiver: u8;
+    static kiwi_receiver_end: u8;
+    static kiwi_sender: u8;
+    static kiwi_sender_end: u8;
+}
+
+pub fn verify() -> Result<(), &'static str> {
+    let mut scheduler = Scheduler::new();
+    unsafe {
+        for (start, end) in [
+            (
+                core::ptr::addr_of!(kiwi_receiver),
+                core::ptr::addr_of!(kiwi_receiver_end),
+            ),
+            (
+                core::ptr::addr_of!(kiwi_sender),
+                core::ptr::addr_of!(kiwi_sender_end),
+            ),
+        ] {
+            let image = core::slice::from_raw_parts(start, end as usize - start as usize);
+            scheduler
+                .spawn(image)
+                .ok_or("could not load the reference process")?;
+        }
+    }
+    scheduler.run();
+    let receiver = scheduler.tasks[0].as_ref().unwrap().status;
+    let sender = scheduler.tasks[1].as_ref().unwrap().status;
+    // Page-fault bits P=1 and U/S=1 prove rejection of a ring-3 read of a
+    // present supervisor page. The surviving process verifies its own stack.
+    if scheduler.preemptions == 0
+        || receiver != Status::Exited(23)
+        || !matches!(sender, Status::Fault { vector: 14, error } if error & 7 == 5)
+    {
+        return Err("preemption, IPC, or user memory isolation failed");
+    }
+    Ok(())
+}

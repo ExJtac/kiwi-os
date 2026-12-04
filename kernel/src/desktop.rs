@@ -1,7 +1,8 @@
-use crate::keyboard::{Key, Keyboard};
+use crate::input::{Event, Input};
+use crate::keyboard::Key;
 use crate::serial;
 use crate::video::FrameBuffer;
-use core::arch::asm;
+use crate::x86::interrupts;
 
 const CATALOG: &str = include_str!("../../catalog/projects.tsv");
 const BACK: u32 = 0x0b1119;
@@ -70,20 +71,46 @@ pub fn run(mut screen: FrameBuffer) -> ! {
         page: Page::Home,
         project: 0,
     };
-    let mut keyboard = Keyboard::new();
-    // This preview polls the reference PC keyboard while interrupt handlers
-    // are still outside the kernel's boot checkpoint.
-    unsafe { asm!("cli", options(nomem, nostack)) };
+    let mut input = Input::new();
+    let mut cursor = (480i16, 320i16);
+    let mut pointer_moved = false;
     state.draw(&mut screen);
+    if input.has_pointer() {
+        draw_cursor(&mut screen, cursor);
+        serial::line("Kiwi OS: PS/2 mouse ready");
+    }
     serial::line("Kiwi OS: graphical desktop ready");
     serial::line(state.page.serial());
     loop {
-        let Some(key) = keyboard.poll() else {
-            core::hint::spin_loop();
+        let Some(event) = input.poll() else {
+            interrupts::wait();
             continue;
         };
-        if state.update(key) {
+        let (changed, moved) = match event {
+            Event::Key(key) => (state.update(key), false),
+            Event::Pointer {
+                dx,
+                dy,
+                left_pressed,
+            } => {
+                let old = cursor;
+                cursor.0 = (cursor.0 + dx).clamp(0, 953);
+                cursor.1 = (cursor.1 + dy).clamp(0, 630);
+                let changed = left_pressed && state.select_at(cursor);
+                (changed, cursor != old)
+            }
+        };
+        if changed || moved {
             state.draw(&mut screen);
+            if input.has_pointer() {
+                draw_cursor(&mut screen, cursor);
+            }
+        }
+        if moved && !pointer_moved {
+            serial::line("Kiwi OS: pointer motion displayed");
+            pointer_moved = true;
+        }
+        if changed {
             serial::line(state.page.serial());
             if state.page == Page::Apps {
                 serial::write("Kiwi OS: selected ");
@@ -93,7 +120,28 @@ pub fn run(mut screen: FrameBuffer) -> ! {
     }
 }
 
+fn draw_cursor(screen: &mut FrameBuffer, (x, y): (i16, i16)) {
+    let (x, y) = (x as usize, y as usize);
+    for row in 0..8 {
+        screen.rect(x, y + row, (row + 1).min(6), 1, INK);
+    }
+    screen.rect(x + 2, y + 7, 2, 3, INK);
+}
+
 impl State {
+    fn select_at(&mut self, (x, y): (i16, i16)) -> bool {
+        if !(40..207).contains(&x) {
+            return false;
+        }
+        for (index, key) in [Key::Home, Key::Apps, Key::Privacy].into_iter().enumerate() {
+            let start = 137 + index as i16 * 51;
+            if (start..start + 39).contains(&y) {
+                return self.update(key);
+            }
+        }
+        false
+    }
+
     fn update(&mut self, key: Key) -> bool {
         let old_page = self.page;
         let old_project = self.project;

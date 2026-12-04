@@ -1,5 +1,4 @@
-// The reference QEMU PC exposes its keyboard on the i8042 controller.
-use core::arch::asm;
+// Decode reference PC keyboard scan codes after i8042 demultiplexing.
 
 #[derive(Clone, Copy)]
 pub enum Key {
@@ -27,15 +26,7 @@ impl Keyboard {
         }
     }
 
-    pub fn poll(&mut self) -> Option<Key> {
-        let status = input(0x64);
-        if status & 1 == 0 || status == 0xff {
-            return None;
-        }
-        let byte = input(0x60);
-        if status & 0xe0 != 0 {
-            return None;
-        }
+    pub fn decode(&mut self, byte: u8) -> Option<Key> {
         if self.skip != 0 {
             self.skip -= 1;
             return None;
@@ -63,12 +54,4 @@ impl Keyboard {
             _ => None,
         }
     }
-}
-
-fn input(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
-    }
-    value
 }

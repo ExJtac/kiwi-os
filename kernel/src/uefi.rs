@@ -140,7 +140,12 @@ pub unsafe fn framebuffer(table: *const c_void) -> Option<FrameBuffer> {
     let set_mode = unsafe { (*gop).set_mode };
     let max_mode = unsafe { (*gop).mode.as_ref() }?.max_mode;
     let mut preferred = None;
-    for index in 0..max_mode {
+    let preferred_size = if cfg!(feature = "section1-probe") {
+        (800, 600)
+    } else {
+        (1024, 768)
+    };
+    for index in 0..max_mode.min(128) {
         let mut info = core::ptr::null_mut();
         let mut size = 0;
         if unsafe { query_mode(gop, index, &mut size, &mut info) } != EFI_SUCCESS {
@@ -148,7 +153,8 @@ pub unsafe fn framebuffer(table: *const c_void) -> Option<FrameBuffer> {
         }
         if size >= size_of::<GraphicsInfo>() {
             if let Some(candidate) = unsafe { info.as_ref() } {
-                if candidate.width == 1024 && candidate.height == 768 && candidate.pixel_format <= 1
+                if (candidate.width, candidate.height) == preferred_size
+                    && candidate.pixel_format <= 1
                 {
                     preferred = Some(index);
                 }
@@ -163,8 +169,9 @@ pub unsafe fn framebuffer(table: *const c_void) -> Option<FrameBuffer> {
     }
     if let Some(index) = preferred {
         let current = unsafe { (*gop).mode.as_ref() }?.index;
-        if current != index && unsafe { set_mode(gop, index) } != EFI_SUCCESS {
-            return None;
+        if current != index {
+            // The current mode remains a fallback if firmware refuses the preference.
+            unsafe { set_mode(gop, index) };
         }
     }
     let mode = unsafe { (*gop).mode.as_ref() }?;
@@ -195,16 +202,35 @@ pub struct MemoryMap {
 
 impl MemoryMap {
     pub fn conventional_pages(&self) -> Option<u64> {
-        let mut pages = 0u64;
-        for offset in (0..self.size).step_by(self.stride) {
-            // Firmware populated the prefix of this descriptor in the static map buffer.
-            let entry =
-                unsafe { read_unaligned(self.buffer.add(offset).cast::<MemoryDescriptor>()) };
-            if entry.kind == EFI_CONVENTIONAL_MEMORY {
-                pages = pages.checked_add(entry.pages)?;
-            }
-        }
-        Some(pages)
+        self.conventional_ranges().try_fold(0u64, |pages, range| {
+            let (start, end) = range.ok()?;
+            pages.checked_add(((end - start) / 4096) as u64)
+        })
+    }
+
+    pub fn conventional_ranges(
+        &self,
+    ) -> impl Iterator<Item = Result<(usize, usize), &'static str>> + '_ {
+        (0..self.size)
+            .step_by(self.stride)
+            .map(|offset| unsafe {
+                read_unaligned(self.buffer.add(offset).cast::<MemoryDescriptor>())
+            })
+            .filter(|entry| entry.kind == EFI_CONVENTIONAL_MEMORY)
+            .map(|entry| {
+                let size = entry
+                    .pages
+                    .checked_mul(4096)
+                    .ok_or("UEFI memory size overflow")?;
+                let end = entry
+                    .physical_start
+                    .checked_add(size)
+                    .ok_or("UEFI memory range overflow")?;
+                if entry.physical_start % 4096 != 0 {
+                    return Err("UEFI conventional memory is not page-aligned");
+                }
+                Ok((entry.physical_start as usize, end as usize))
+            })
     }
 }
 

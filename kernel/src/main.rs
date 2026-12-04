@@ -2,10 +2,19 @@
 #![no_main]
 
 mod desktop;
+mod input;
 mod keyboard;
+#[cfg(feature = "section1-probe")]
+mod net;
+#[cfg(feature = "section1-probe")]
+mod probe;
+mod process;
 mod serial;
+mod storage;
 mod uefi;
 mod video;
+mod virtio;
+mod x86;
 
 use core::arch::asm;
 use core::ffi::c_void;
@@ -39,11 +48,60 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
     serial::write("Kiwi OS: conventional 4 KiB pages: ");
     serial::decimal(pages);
     serial::line("");
+    x86::interrupts::disable();
+    if let Err(message) = x86::memory::initialize(&map) {
+        fail(message);
+    }
+    serial::line("Kiwi OS: kernel page tables active");
+    x86::interrupts::initialize();
+    if let Err(message) = process::verify() {
+        fail(message);
+    }
+    serial::line("Kiwi OS: isolated processes passed timer preemption, IPC and fault recovery");
+    x86::interrupts::enable();
+    let mut devices = virtio::Devices::discover();
+    for block in devices.blocks.iter_mut().flatten() {
+        match storage::Store::mount(block) {
+            Ok(Some(mut store)) => {
+                if let Err(message) = store.validate() {
+                    serial::write("Kiwi OS: data volume skipped: ");
+                    serial::line(message);
+                    continue;
+                }
+                serial::line("Kiwi OS: Kiwi data volume mounted");
+                #[cfg(feature = "section1-probe")]
+                if let Err(message) = probe::storage(&mut store) {
+                    fail(message);
+                }
+            }
+            Ok(None) => {}
+            Err(message) => {
+                serial::write("Kiwi OS: disk skipped: ");
+                serial::line(message);
+            }
+        }
+    }
+    if devices.network.is_some() {
+        serial::line("Kiwi OS: VirtIO Ethernet ready");
+        #[cfg(feature = "section1-probe")]
+        if let Err(message) = probe::network(devices.network.as_mut().unwrap()) {
+            fail(message);
+        }
+    }
     serial::line("Kiwi OS: kernel checkpoint reached");
     if let Some(screen) = screen {
+        let (width, height) = screen.size();
+        serial::write("Kiwi OS: framebuffer ");
+        serial::decimal(width as u64);
+        serial::write("x");
+        serial::decimal(height as u64);
+        serial::line("");
         desktop::run(screen);
     }
-    halt()
+    serial::line("Kiwi OS: no framebuffer; serial diagnostics active");
+    loop {
+        x86::interrupts::wait();
+    }
 }
 
 #[panic_handler]
@@ -52,7 +110,12 @@ fn panic(_: &PanicInfo<'_>) -> ! {
     halt()
 }
 
+fn fail(message: &str) -> ! {
+    serial::write("Kiwi OS: ");
+    serial::line(message);
+    halt()
+}
+
 fn halt() -> ! {
-    // Kiwi has no interrupt handlers at this checkpoint.
     unsafe { asm!("cli", "2: hlt", "jmp 2b", options(nomem, nostack, noreturn)) }
 }

@@ -37,7 +37,9 @@ impl FrameBuffer {
             || height < 480
             || stride < width
             || required > bytes
-            || base.checked_add(required).is_none()
+            || base
+                .checked_add(required)
+                .is_none_or(|end| end > crate::x86::memory::IDENTITY_END)
             || width > 4096
             || height > 4096
         {
@@ -56,6 +58,10 @@ impl FrameBuffer {
             left: (width - canvas_w) / 2,
             top: (height - canvas_h) / 2,
         })
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
     }
 
     fn color(&self, rgb: u32) -> u32 {
