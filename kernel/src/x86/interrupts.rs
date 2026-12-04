@@ -12,6 +12,7 @@ const KERNEL_CODE: u16 = 8;
 const USER_DATA: u64 = 24 | 3;
 const USER_CODE: u64 = 32 | 3;
 pub const CLOCK: u64 = 32;
+const COM1: u64 = 36;
 pub const SYSCALL: u64 = 128;
 pub const FREQUENCY: u64 = 100;
 
@@ -178,6 +179,7 @@ vectors!(
 );
 extern "sysv64" {
     fn kiwi_vector_32();
+    fn kiwi_vector_36();
     fn kiwi_vector_128();
     fn kiwi_vector_255();
     fn kiwi_load_tables(gdt: *const DescriptorTable, idt: *const DescriptorTable);
@@ -210,6 +212,9 @@ pub fn initialize() {
             .add(CLOCK as usize)
             .write(Gate::new(kiwi_vector_32, false, 0));
         gates
+            .add(COM1 as usize)
+            .write(Gate::new(kiwi_vector_36, false, 0));
+        gates
             .add(SYSCALL as usize)
             .write(Gate::new(kiwi_vector_128, true, 0));
         let gdt = DescriptorTable {
@@ -235,6 +240,11 @@ pub fn enable() {
 
 pub fn wait() {
     unsafe { asm!("hlt", options(nostack)) };
+}
+
+pub fn enable_serial() {
+    let mask = super::port::read8(0x21);
+    write8(0x21, mask & !(1 << (COM1 - CLOCK)));
 }
 
 pub fn ticks() -> u64 {
@@ -266,6 +276,11 @@ fn initialize_timer() {
 
 #[no_mangle]
 extern "sysv64" fn kiwi_dispatch(frame: &mut Frame, fp: &mut FloatingPoint) -> u64 {
+    if frame.vector == COM1 {
+        serial::receive_interrupt();
+        write8(0x20, 0x20);
+        return 1;
+    }
     if frame.vector == CLOCK {
         TICKS.fetch_add(1, Ordering::Relaxed);
         write8(0x20, 0x20);

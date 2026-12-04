@@ -1,6 +1,6 @@
 //! Own frames reported as conventional memory by UEFI. The 4 GiB identity
 //! window is supervisor-only and covers QEMU RAM, firmware and PCI apertures.
-use crate::uefi::MemoryMap;
+use crate::firmware::handoff::MemoryMap;
 use core::arch::{asm, x86_64::__cpuid};
 use core::ptr::{addr_of_mut, copy_nonoverlapping, write_bytes};
 

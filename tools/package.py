@@ -18,7 +18,8 @@ LAST_SECTOR = DISK_BYTES // SECTOR_BYTES - 34
 DATA_START = (DISK_BYTES - 4 * 1024 * 1024) // SECTOR_BYTES
 DATA_GUID = "d17f426a-3289-4fd7-98ea-d16b5ab93b07"
 FONT_LICENSE = ROOT / "kernel/assets/OFL-Inter.txt"
-ARCHIVE_NAME = "Kiwi-OS-0.2.0-x86_64-UEFI.zip"
+BOOT_FILE = {"x86_64": "BOOTX64.EFI", "aarch64": "BOOTAA64.EFI"}
+ARCHIVE_NAME = "Kiwi-OS-0.2.0-{arch}-UEFI.zip"
 
 START = """Kiwi OS 0.2.0 • Graphical preview
 
@@ -43,6 +44,16 @@ In Kiwi
   Keep the same disk image when rebooting so your files stay available.
 
 SHA256SUMS.txt contains the digest of the downloaded ZIP.
+"""
+
+
+ARM_START = """Kiwi OS 0.2.0 • Native ARM64 boot preview
+
+Attach Kiwi-OS-aarch64.img to a disposable ARM64 UEFI QEMU virt machine.
+Use a PL011 serial console to see the firmware handoff and memory checkpoint.
+This preview contains the native ARM64 boot kernel and the offline CAS-TX
+catalog. The Kiwi desktop, storage driver, input and network are still x86-64
+features. This ARM64 build has not been tested in Parallels.
 """
 
 
@@ -118,7 +129,7 @@ platform.addEventListener('change', filter);
     return page.replace("CATALOG_URL", CATALOG).replace("PROJECT_COUNT", str(len(entries))).replace("CARDS", "".join(cards))
 
 
-def boot_disk(image, disk):
+def boot_disk(image, disk, arch="x86_64"):
     with disk.open("xb") as stream:
         stream.truncate(DISK_BYTES)
 
@@ -136,7 +147,7 @@ def boot_disk(image, disk):
     run("mformat", "-i", partition, "-F", "-T", str(DATA_START - START_SECTOR), "::")
     run("mmd", "-i", partition, "::/EFI")
     run("mmd", "-i", partition, "::/EFI/BOOT")
-    run("mcopy", "-i", partition, str(image), "::/EFI/BOOT/BOOTX64.EFI")
+    run("mcopy", "-i", partition, str(image), f"::/EFI/BOOT/{BOOT_FILE[arch]}")
     with disk.open("r+b") as stream:
         stream.seek(DATA_START * SECTOR_BYTES)
         stream.write(b"KIWIFS01")
@@ -146,22 +157,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("--output", type=Path, required=True, help="Directory for the ZIP")
+    parser.add_argument("--arch", choices=BOOT_FILE, default="x86_64")
     args = parser.parse_args()
     entries = load_snapshot(ROOT / "catalog/projects.tsv")
     if not entries:
         parser.error("The CAS-TX catalog is empty")
     args.output.mkdir(parents=True, exist_ok=True)
-    archive = args.output / ARCHIVE_NAME
+    archive = args.output / ARCHIVE_NAME.format(arch=args.arch)
     if archive.exists():
         parser.error(f"Package already exists: {archive}")
     with tempfile.TemporaryDirectory(prefix="kiwi-package-") as temporary:
-        disk = Path(temporary) / "Kiwi-OS-x86_64.img"
-        boot_disk(args.image.resolve(strict=True), disk)
-        staged = Path(temporary) / ARCHIVE_NAME
+        disk = Path(temporary) / f"Kiwi-OS-{args.arch}.img"
+        boot_disk(args.image.resolve(strict=True), disk, args.arch)
+        staged = Path(temporary) / archive.name
         with ZipFile(staged, "x", compression=ZIP_DEFLATED, compresslevel=6) as bundle:
             bundle.write(disk, disk.name)
             bundle.writestr("CAS-TX Apps.html", browser_catalog(entries))
-            bundle.writestr("Start Here.txt", START)
+            bundle.writestr("Start Here.txt", START if args.arch == "x86_64" else ARM_START)
             bundle.write(FONT_LICENSE, "Font License.txt")
         with staged.open("rb") as source, archive.open("xb") as output:
             try:

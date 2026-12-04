@@ -1,0 +1,102 @@
+//! UEFI 64-bit entry structures shared by the kernel and installer.
+#![allow(dead_code)] // Each EFI entry point uses a different subset.
+use core::ffi::c_void;
+use core::mem::{offset_of, size_of};
+
+#[path = "firmware/handoff.rs"]
+pub mod handoff;
+
+pub const EFI_SUCCESS: usize = 0;
+pub type Handle = *mut c_void;
+
+#[repr(C)]
+pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
+
+#[repr(C)]
+pub struct TableHeader {
+    signature: u64,
+    revision: u32,
+    header_size: u32,
+    crc32: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+pub struct SystemTable {
+    header: TableHeader,
+    firmware_vendor: *const u16,
+    firmware_revision: u32,
+    console_in_handle: Handle,
+    pub console_in: *mut c_void,
+    console_out_handle: Handle,
+    pub console_out: *mut c_void,
+    error_handle: Handle,
+    error_output: *mut c_void,
+    pub runtime_services: *const RuntimeServices,
+    pub boot_services: *const BootServices,
+}
+
+#[repr(C)]
+pub struct RuntimeServices {
+    header: TableHeader,
+    pub get_time: unsafe extern "efiapi" fn(*mut Time, *mut c_void) -> usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Time {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pad1: u8,
+    pub nanosecond: u32,
+    time_zone: i16,
+    daylight: u8,
+    pad2: u8,
+}
+
+#[repr(C)]
+pub struct BootServices {
+    header: TableHeader,
+    preceding_entries: [usize; 4],
+    pub get_memory_map: unsafe extern "efiapi" fn(
+        *mut usize,
+        *mut c_void,
+        *mut usize,
+        *mut usize,
+        *mut u32,
+    ) -> usize,
+    allocate_pool: usize,
+    pub free_pool: unsafe extern "efiapi" fn(*mut c_void) -> usize,
+    entries_before_handle: [usize; 9],
+    pub handle_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> usize,
+    entries_before_exit: [usize; 9],
+    pub exit_boot_services: unsafe extern "efiapi" fn(Handle, usize) -> usize,
+    pub get_next_monotonic_count: unsafe extern "efiapi" fn(*mut u64) -> usize,
+    pub stall: unsafe extern "efiapi" fn(usize) -> usize,
+    pub set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> usize,
+    entries_before_locate_handle: [usize; 6],
+    pub locate_handle_buffer: unsafe extern "efiapi" fn(
+        u32,
+        *const Guid,
+        *mut c_void,
+        *mut usize,
+        *mut *mut Handle,
+    ) -> usize,
+    pub locate_protocol:
+        unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> usize,
+}
+
+const _: () = {
+    assert!(size_of::<Guid>() == 16);
+    assert!(offset_of!(SystemTable, boot_services) == 96);
+    assert!(offset_of!(BootServices, get_memory_map) == 56);
+    assert!(offset_of!(BootServices, handle_protocol) == 152);
+    assert!(offset_of!(BootServices, exit_boot_services) == 232);
+    assert!(offset_of!(BootServices, stall) == 248);
+    assert!(offset_of!(BootServices, locate_handle_buffer) == 312);
+    assert!(offset_of!(BootServices, locate_protocol) == 320);
+};

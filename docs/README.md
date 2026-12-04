@@ -10,6 +10,18 @@ Attach **Kiwi-OS-x86_64.img** to a disposable x86-64 UEFI virtual machine. The Q
 
 The tagged graphical preview has keyboard input and a firmware-provided framebuffer. The source tree also contains the kernel and virtual hardware work described below.
 
+## Section 3 installer and virtual machines
+
+Choose the installer ISO to set up a new drive, or import the raw disk from the ready-to-run ZIP and boot immediately. Both use UEFI. The x86-64 build includes the Kiwi desktop and offline CAS-TX catalog. The native ARM64 build is a boot preview for QEMU's `virt` board and reports its firmware handoff and memory on the PL011 serial console.
+
+Boot the ISO with a new, zero-filled virtual disk of at least 80 MiB and 512-byte sectors. The installer excludes its own boot media. It shows drive size and firmware device path, checks the entire target for existing data, and lists both partitions and their sector ranges before asking you to type `INSTALL <drive number>`. Esc cancels. Use the VM's device list to map the firmware device path to a virtual disk if you attach several drives.
+
+The installer accepts a dedicated blank drive or a matching interrupted install. Existing partitions, unrecognized data, removable drives, and native 4 KiB-sector drives are refused. It writes a GPT, a FAT32 EFI boot partition, and a reference file volume. After installation, shut down, detach the ISO, and boot the same target disk. If power is lost, boot the same ISO again. Recovery validates the on-disk record and checks that existing writes match that install before it resumes. Recovery from a partially written sector can require a new scratch disk.
+
+On x86-64 without a framebuffer, open the VM's serial console. Run `key-status` to check for a saved key. To enroll, type `enroll ` followed by the `ssh-ed25519` public-key line from your `.pub` file. The console saves the key to the writable Kiwi volume when explicitly requested. The saved key uses one of the eight entries on that volume. Remote SSH login and DHCP are future work.
+
+Validation covers QEMU guests with OVMF on x86-64 and AAVMF on ARM64. Direct Vultr custom-ISO boot, Parallels, installation alongside existing partitions, Secure Boot signing, and physical hardware have no validation in this milestone. The ARM64 preview reaches its native kernel checkpoint. Its desktop, runtime input, storage, and networking drivers are future work.
+
 ## Section 2 desktop source build
 
 The source build opens an original Kiwi workspace with a dock, searchable app launcher, quick settings, and in-session notifications. Move windows by their title bars and resize them at the lower-right corner. Drag to an edge to snap. The desktop uses a double buffer and a short, optional launch animation.
@@ -48,7 +60,7 @@ The source build targets one x86-64 CPU in QEMU Q35 with OVMF UEFI. The verified
 - **Processes.** Each process has a private address space, an executable code page, a guarded non-executable stack, and register-based system calls for yield, send, receive, and exit. The built-in programs verify timer preemption, private stacks, message delivery, and survival after an attempted user-mode read of a supervisor page.
 - **Storage.** Kiwi validates GPT header and table checksums and partition extents before opening a typed Kiwi data volume. The reference filesystem holds eight named files of up to 456 bytes each. It flushes updates to a second sector and can recover the prior valid generation if the newest is damaged.
 - **Virtual devices.** The current preview can draw at 1024×768 and the lab build exercises 800×600. The i8042 driver delivers keyboard input and pointer motion. The network lab verifies VirtIO Ethernet, ARP, and IPv4 UDP to a configured peer over a loopback-only virtual link.
-- **Release scope.** Standard startup performs no disk writes or outbound traffic. The desktop writes to a mounted Kiwi data volume when you save a file or change settings. The lab build additionally exercises a formatted scratch volume and a configured network peer. Real hardware drivers and a user-facing installer are later milestones.
+- **Release scope.** Standard startup performs no disk writes or outbound traffic. The desktop writes to a mounted Kiwi data volume when you save a file or change settings. The lab build additionally exercises a formatted scratch volume and a configured network peer. The installer and serial setup perform their own explicit writes.
 
 ## Build and test
 
@@ -87,6 +99,30 @@ python3 -B tests/section1.py "$probe" --standard-image "$kiwi_image"
 python3 -B tools/package.py "$probe" --output "$kiwi_build_dir/alternate"
 python3 -B tests/desktop.py "$kiwi_build_dir/alternate/Kiwi-OS-0.2.0-x86_64-UEFI.zip" \
   --width 800 --height 600 --screenshots "$kiwi_build_dir/alternate/screens"
+```
+
+Build the installer ISO with Python, the same packaging dependencies, and `xorriso`. The optional second ISO is a test fixture that pauses after writing the payload so a VM stopped at that point can be recovered using the regular ISO.
+
+```sh
+python3 -B tools/install_media.py "$kiwi_image" \
+  --output "$kiwi_build_dir/Kiwi-OS-x86_64-installer.iso" \
+  --interrupt-fixture "$kiwi_build_dir/interruption-fixture.iso"
+python3 -B tests/install.py "$kiwi_build_dir/Kiwi-OS-x86_64-installer.iso" \
+  --interrupt-iso "$kiwi_build_dir/interruption-fixture.iso"
+```
+
+Use the ARM64 UEFI Rust target, QEMU's ARM system emulator, and AAVMF to build and verify the native boot preview.
+
+```sh
+rustup target add aarch64-unknown-uefi
+CARGO_TARGET_DIR="$kiwi_build_dir" cargo build \
+  --manifest-path kernel/Cargo.toml --release --locked \
+  --target aarch64-unknown-uefi --features arm-preview --bin kiwi-arm64
+arm_image="$kiwi_build_dir/aarch64-unknown-uefi/release/kiwi-arm64.efi"
+python3 -B tools/package.py "$arm_image" --arch aarch64 --output "$kiwi_build_dir"
+python3 -B tools/install_media.py "$arm_image" --arch aarch64 \
+  --output "$kiwi_build_dir/Kiwi-OS-aarch64-installer.iso"
+python3 -B tests/install.py --arm-iso "$kiwi_build_dir/Kiwi-OS-aarch64-installer.iso"
 ```
 
 Run `python3 -B tools/sync_catalog.py` before building when you want to refresh the snapshot from the live CAS-TX catalog. The EFI image and bundled catalog both use the checked-in snapshot in `catalog/projects.tsv`.

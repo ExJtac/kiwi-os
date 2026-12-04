@@ -1,7 +1,8 @@
 mod gpt;
 
+use crate::disk::{crc, u32_at, u64_at};
 use crate::virtio::block::{Block, SECTOR};
-use gpt::{crc, kiwi_partition, u32_at, u64_at};
+use gpt::kiwi_partition;
 
 const FORMAT: &[u8; 8] = b"KIWIFS01";
 const FILE: &[u8; 8] = b"KIWIFILE";

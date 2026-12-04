@@ -2,6 +2,9 @@
 #![no_main]
 
 mod desktop;
+mod disk;
+mod firmware;
+mod headless;
 mod input;
 mod keyboard;
 #[cfg(feature = "section1-probe")]
@@ -27,7 +30,7 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
     serial::line("Kiwi OS: loader started");
     let screen = unsafe { uefi::framebuffer(system_table) };
     // Firmware enters this image once and supplies a live handle and system table.
-    let map = match unsafe { uefi::exit_boot_services(image, system_table) } {
+    let map = match unsafe { firmware::handoff::exit_boot_services(image, system_table) } {
         Ok(map) => map,
         Err(message) => {
             serial::write("Kiwi OS: boot failed: ");
@@ -112,9 +115,7 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
         desktop::run(screen, data);
     }
     serial::line("Kiwi OS: no framebuffer; serial diagnostics active");
-    loop {
-        x86::interrupts::wait();
-    }
+    headless::run(data);
 }
 
 #[panic_handler]

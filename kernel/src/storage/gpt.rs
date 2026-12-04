@@ -2,9 +2,7 @@
 //! entire primary table before returning the extent of the Kiwi data volume.
 use crate::virtio::block::{Block, SECTOR};
 
-pub(super) const KIWI_DATA: [u8; 16] = [
-    0x6a, 0x42, 0x7f, 0xd1, 0x89, 0x32, 0xd7, 0x4f, 0x98, 0xea, 0xd1, 0x6b, 0x5a, 0xb9, 0x3b, 0x07,
-];
+use crate::disk::{crc, u32_at, u64_at, Crc, KIWI_DATA};
 const ENTRY_SIZE: usize = 128;
 const MAX_ENTRIES: usize = 128;
 
@@ -103,39 +101,4 @@ pub fn kiwi_partition(disk: &mut Block) -> Result<Option<Extent>, &'static str> 
         return Err("GPT partition table checksum failed");
     }
     Ok(kiwi)
-}
-
-pub(super) fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-pub(super) fn u64_at(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
-}
-
-pub(super) fn crc(bytes: &[u8]) -> u32 {
-    let mut checksum = Crc::new();
-    checksum.add(bytes);
-    checksum.finish()
-}
-
-struct Crc(u32);
-
-impl Crc {
-    fn new() -> Self {
-        Self(u32::MAX)
-    }
-
-    fn add(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 ^= u32::from(byte);
-            for _ in 0..8 {
-                self.0 = (self.0 >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(self.0 & 1));
-            }
-        }
-    }
-
-    fn finish(self) -> u32 {
-        !self.0
-    }
 }

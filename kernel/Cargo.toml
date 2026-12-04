@@ -7,6 +7,19 @@ publish = false
 
 [features]
 section1-probe = []
+installer = []
+installer-interrupt = ["installer"]
+arm-preview = []
+
+[[bin]]
+name = "kiwi-installer"
+path = "src/installer/main.rs"
+required-features = ["installer"]
+
+[[bin]]
+name = "kiwi-arm64"
+path = "src/arm/main.rs"
+required-features = ["arm-preview"]
 
 [profile.dev]
 panic = "abort"
