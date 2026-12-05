@@ -13,13 +13,13 @@ from package import BOOT_FILE, DATA_START, DISK_BYTES, FONT_LICENSE, LAST_SECTOR
 from sync_catalog import ROOT
 
 
-def build_payload(kernel, workspace, arch):
+def build_payload(kernel, workspace, arch, app=None):
     source = workspace / "disk.img"
-    boot_disk(kernel, source, arch)
+    boot_disk(kernel, source, arch, app)
     records = bytearray()
     with source.open("rb") as image:
         image.seek(START_SECTOR * SECTOR_BYTES)
-        for lba in range(START_SECTOR, DATA_START + 1):
+        for lba in range(START_SECTOR, DATA_START + 1 + (app is not None)):
             sector = image.read(SECTOR_BYTES)
             if len(sector) != SECTOR_BYTES:
                 raise ValueError("Incomplete install payload")
@@ -104,11 +104,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path, help="Native Kiwi EFI executable")
     parser.add_argument("--arch", choices=BOOT_FILE, default="x86_64")
+    parser.add_argument("--app", type=Path, help="Stage one offline signed Kiwi app")
     parser.add_argument("--output", required=True, type=Path, help="New ISO file path")
     parser.add_argument("--usb-output", type=Path, help="Also build a raw USB installer image")
     parser.add_argument("--interrupt-fixture", type=Path,
                         help="Also build a test-only ISO that pauses mid-install")
     args = parser.parse_args()
+    if args.app and args.arch != "x86_64":
+        parser.error("The offline app runtime requires x86-64")
+    app = args.app.read_bytes() if args.app else None
     outputs = [(args.output, "installer")]
     if args.interrupt_fixture:
         outputs.append((args.interrupt_fixture, "installer-interrupt"))
@@ -122,7 +126,7 @@ def main():
             parser.error(f"Output already exists: {path}")
     with tempfile.TemporaryDirectory(prefix="kiwi-install-media-") as directory:
         workspace = Path(directory)
-        payload = build_payload(args.kernel.resolve(strict=True), workspace, args.arch)
+        payload = build_payload(args.kernel.resolve(strict=True), workspace, args.arch, app)
         for path, feature in outputs:
             usb = args.usb_output if feature == "installer" else None
             build_media(payload, workspace / feature, path, args.arch, feature, usb)

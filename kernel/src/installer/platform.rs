@@ -26,128 +26,30 @@ const PATH_TO_TEXT: Guid = Guid(
     0x4852,
     [0x90, 0xcc, 0x55, 0x1a, 0x4e, 0x4a, 0x7f, 0x1c],
 );
-const NOT_READY: usize = (1 << (usize::BITS - 1)) | 6;
 pub const CHUNK: usize = 128 * 1024;
 
-#[repr(C)]
-struct TextInput {
-    reset: usize,
-    read_key: unsafe extern "efiapi" fn(*mut Self, *mut Key) -> usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Key {
-    scan: u16,
-    unicode: u16,
-}
-
-#[repr(C)]
-struct TextOutput {
-    reset: usize,
-    output: unsafe extern "efiapi" fn(*mut Self, *const u16) -> usize,
-}
-
-pub struct Console<'a> {
-    input: *mut TextInput,
-    output: *mut TextOutput,
-    boot: &'a BootServices,
-}
-
-impl<'a> Console<'a> {
-    pub fn new(system: &'a SystemTable, boot: &'a BootServices) -> Option<Self> {
-        if system.console_in.is_null() || system.console_out.is_null() {
-            return None;
-        }
-        Some(Self {
-            input: system.console_in.cast(),
-            output: system.console_out.cast(),
-            boot,
-        })
-    }
-
-    pub fn read_line<'b>(&mut self, line: &'b mut [u8]) -> Option<&'b str> {
-        let mut count = 0;
-        loop {
-            let mut key = Key::default();
-            let status = unsafe { ((*self.input).read_key)(self.input, &mut key) };
-            match status {
-                NOT_READY => {
-                    unsafe { (self.boot.stall)(10_000) };
-                    continue;
-                }
-                0 => {}
-                _ => return None,
+pub fn identity(
+    console: &mut crate::firmware::console::Console<'_>,
+    boot: &BootServices,
+    target: Target<'_>,
+) {
+    let mut result = ptr::null_mut();
+    let status = unsafe { (boot.locate_protocol)(&PATH_TO_TEXT, ptr::null_mut(), &mut result) };
+    if status == 0 && !result.is_null() {
+        let converter = unsafe { &*result.cast::<PathConverter>() };
+        let name = unsafe { (converter.path)(target.path.as_ptr(), 0, 0) };
+        if !name.is_null() {
+            unsafe {
+                console.write_firmware_text(name);
+                (boot.free_pool)(name.cast());
             }
-            match (key.scan, key.unicode) {
-                (0x17, _) | (_, 27) => return None,
-                (_, 13) => {
-                    let _ = fmt::Write::write_str(self, "\n");
-                    return core::str::from_utf8(&line[..count]).ok();
-                }
-                (_, 8) if count != 0 => {
-                    count -= 1;
-                    self.print_units(&[8, 32, 8, 0]);
-                }
-                (_, code @ 32..=126) if count < line.len() => {
-                    line[count] = code as u8;
-                    count += 1;
-                    self.print_units(&[code, 0]);
-                }
-                _ => {}
-            }
+            return;
         }
     }
-
-    fn print_units(&mut self, utf16: &[u16]) {
-        unsafe { ((*self.output).output)(self.output, utf16.as_ptr()) };
-    }
-
-    pub fn identity(&mut self, target: Target) {
-        let mut result = ptr::null_mut();
-        let status =
-            unsafe { (self.boot.locate_protocol)(&PATH_TO_TEXT, ptr::null_mut(), &mut result) };
-        if status == 0 && !result.is_null() {
-            let converter = unsafe { &*result.cast::<PathConverter>() };
-            let name = unsafe { (converter.path)(target.path.as_ptr(), 0, 0) };
-            if !name.is_null() {
-                unsafe {
-                    ((*self.output).output)(self.output, name);
-                    (self.boot.free_pool)(name.cast());
-                }
-                return;
-            }
-        }
-        let _ = fmt::Write::write_fmt(
-            self,
-            format_args!("firmware device {:08x}", disk::crc(target.path)),
-        );
-    }
-}
-
-impl fmt::Write for Console<'_> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        let mut line = [0u16; 128];
-        let mut used = 0;
-        for unit in text.encode_utf16() {
-            if unit == 10 {
-                line[used] = 13;
-                used += 1;
-            }
-            line[used] = unit;
-            used += 1;
-            if used >= line.len() - 2 {
-                line[used] = 0;
-                self.print_units(&line);
-                used = 0;
-            }
-        }
-        if used != 0 {
-            line[used] = 0;
-            self.print_units(&line);
-        }
-        Ok(())
-    }
+    let _ = fmt::Write::write_fmt(
+        console,
+        format_args!("firmware device {:08x}", disk::crc(target.path)),
+    );
 }
 
 #[repr(C)]

@@ -10,6 +10,8 @@ mod keyboard;
 #[cfg(feature = "section1-probe")]
 mod net;
 mod nvme;
+mod package;
+mod privacy;
 #[cfg(feature = "section1-probe")]
 mod probe;
 mod process;

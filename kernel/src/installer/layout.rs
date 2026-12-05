@@ -52,8 +52,11 @@ impl Payload {
             return None;
         }
         let mut previous = payload.esp_start - 1;
-        for (lba, _) in payload.sectors() {
-            if lba <= previous || lba > payload.data_start {
+        for (lba, bytes) in payload.sectors() {
+            if lba <= previous
+                || lba > payload.data_start + 1
+                || (lba == payload.data_start + 1 && !bytes.starts_with(b"KIWIFILE"))
+            {
                 return None;
             }
             previous = lba;

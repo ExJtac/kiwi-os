@@ -1,6 +1,6 @@
 # Kiwi OS
 
-Kiwi is a new operating system project with an original, freestanding Rust kernel. The x86-64 UEFI preview draws its own desktop and uses a PC keyboard after firmware boot services end. The boot image uses Rust's built-in target support and has no external crate dependencies.
+Kiwi is a new operating system project with an original, freestanding Rust kernel. The x86-64 UEFI preview draws its own desktop and uses a PC keyboard after firmware boot services end. The boot image uses Rust's built-in UEFI targets. The signed application and recovery loaders use pinned Ed25519 and SHA-256 libraries.
 
 ## Try the graphical preview
 
@@ -9,6 +9,81 @@ Download the ZIP from the [Kiwi preview release](https://github.com/ExJtac/kiwi-
 Attach **Kiwi-OS-x86_64.img** to a disposable x86-64 UEFI virtual machine. The QEMU reference configuration uses a standard VGA adapter, a PC keyboard, and 512 MiB of RAM. Use **1**, **2**, or **3** to switch between Overview, CAS-TX apps, and Privacy. Use **Up** and **Down** to select a project, **Enter** on Overview to browse, and **Esc** to return home.
 
 The tagged graphical preview has keyboard input and a firmware-provided framebuffer. The source tree also contains the kernel and virtual hardware work described below.
+
+## Section 5 app privacy and offline recovery
+
+Open **Privacy** from the launcher or press **3** from the workspace. Select a local file and run **Document Inspector** or the installed signed app. Kiwi pauses the native x86-64 process and tells you exactly which operation it requested and which file it wants. **Allow once** grants a read-only snapshot for that request. **Always allow** remembers the exact app package and file name on the Kiwi volume. **Block** denies access and remembers the decision when the volume is writable. Enter defaults to Block. Escape blocks this run. **Revoke saved** clears remembered decisions.
+
+Saved choices trust the Kiwi volume. Apps cannot write them through the sandbox. Offline protection against someone with raw disk access is pending.
+
+The app runner grants file reads only through the broker. It blocks camera, microphone, speaker audio, screen capture, location, clipboard, file writes and network access. The preview has no brokered providers for those operations. An installed app with no declared file capability cannot use a file grant. Kiwi checks the offline app signature on startup, before execution, when you choose **Check integrity**, and every 24 hours of uptime. This scan covers the staged app package.
+
+**Local performance tuning** is off by default. Enable it in Settings to adapt window launch animations to locally measured render times. It keeps the measurements in memory, sends no telemetry, and preserves the reduced-motion preference. Local AI models and optional IP masking are future milestones.
+
+Use the separate recovery image to check signed system releases from a firmware-booted environment. Its menu boots the verified known-good image by default and lets you try a newer signed candidate. It refuses a damaged or unverified candidate and falls back to the known-good image. Recovery uses a copy of each system image and does not edit the installed disk or firmware keys. If a candidate fails after firmware handoff, reboot the recovery media and choose the known-good image. Automatic promotion, booting a previous slot after unattended kernel failures, disk encryption, and OS-wide tamper monitoring remain open.
+
+## Section 6 native apps and SDK preview
+
+**Editor** saves local plain-text documents and displays live word and character counts. **Kiwi Sheets** is available in the launcher and on **F9**. It has a six-row, four-column workbook, cell references, checked integer arithmetic, and `SUM(A1:B3)`. Use **Ctrl+S** to save the workbook, **Ctrl+O** to reopen it, and **Ctrl+E** to export computed values to CSV. The workbook and CSV share the local Kiwi volume with Editor files. Physical printing is outside this preview.
+
+| Executable format | Kiwi status |
+| --- | --- |
+| Signed x86-64 Kiwi ABI 1 package | Runs offline in a separate process with brokered file access |
+| Windows PE, Linux ELF, macOS Mach-O | Compatibility runtimes and individual app validation are pending |
+
+The CAS-TX catalog remains available as an offline project and download index. Its Windows, Linux, and macOS download links are for those host systems.
+
+### Native app ABI 1
+
+Build a position-independent x86-64 image with one code page and one writable, non-executable stack page. No relocations, external libraries, or ambient device access are available. A package fits one 456-byte volume record, including the 16-byte header, app name, and 64-byte Ed25519 signature. Declare the operations the app intends to request before signing. Declarations alone grant no access.
+
+| `rax` | `rdi` | Effect |
+| --- | --- | --- |
+| 3 | Exit code | Exit the process |
+| 16 | Capability number | Request access. File read is 1. Kiwi returns the approved snapshot length or all ones when access is unavailable |
+| 17 | Offset in the approved file | Read a byte or return all ones when there is no grant or the offset is out of range |
+| 18 | Unsigned result | Display the numeric result in Kiwi's Privacy view and end the process |
+
+Calls use `int 0x80`. Other services return all ones. The signed header format and declaration names are implemented in [the package tool](../tools/kiwi_app.py), with a complete [Inspector assembly example](../sdk/examples/inspector.s).
+
+### Build a signed offline app
+
+Use your Ed25519 PEM keys with OpenSSL and a GNU x86-64 assembler and objcopy. Store the private key outside the checkout and give the Kiwi build only the public key.
+
+```sh
+kiwi_build_dir=$(mktemp -d)
+as --64 -msyntax=intel -mnaked-reg sdk/examples/inspector.s -o "$kiwi_build_dir/inspector.o"
+objcopy -O binary -j .text "$kiwi_build_dir/inspector.o" "$kiwi_build_dir/inspector.bin"
+python3 -B tools/kiwi_app.py sign "$kiwi_build_dir/inspector.bin" \
+  --name "Signed Inspector" --permission read-file --key "$app_key" \
+  --output "$kiwi_build_dir/inspector.kapp"
+python3 -B tools/kiwi_app.py verify "$kiwi_build_dir/inspector.kapp" --key "$app_public_key"
+KIWI_APP_PUBLIC_KEY="$(python3 -B tools/kiwi_app.py public-hex "$app_public_key")" \
+  CARGO_TARGET_DIR="$kiwi_build_dir" cargo build --manifest-path kernel/Cargo.toml \
+  --locked --release --target x86_64-unknown-uefi --bin kiwi
+python3 -B tools/package.py "$kiwi_build_dir/x86_64-unknown-uefi/release/kiwi.efi" \
+  --app "$kiwi_build_dir/inspector.kapp" --output "$kiwi_build_dir/app-vm"
+```
+
+The VM packager and installer-media builder accept one `--app` package. It is staged on the local data volume and verified again by Kiwi before the process starts. Use `tests/private_apps.py` with the resulting x86-64 VM ZIP to exercise local files, consent, revocation, and the workbook.
+
+### Prepare a signed recovery image
+
+The [offline signing tool](../tools/secure_media.py) uses `sbsign` and `sbverify` with an owner-managed UEFI certificate and key. Run `sign-efi` on the known-good and candidate EFI executables. Run `seal` on the signed executable bytes with a separate Ed25519 release key, giving the candidate a higher release number. The manifest binds the image size and SHA-256 to that signed release number.
+
+```sh
+python3 -B tools/secure_media.py verify "$candidate" "$candidate_manifest" \
+  --public-key "$release_public_key" --certificate "$firmware_certificate"
+python3 -B tools/secure_media.py build-recovery \
+  --current "$known_good" --current-manifest "$known_good_manifest" \
+  --candidate "$candidate" --candidate-manifest "$candidate_manifest" \
+  --public-key "$release_public_key" --certificate "$firmware_certificate" \
+  --firmware-key "$firmware_key" --output "$kiwi_build_dir/kiwi-recovery.efi"
+python3 -B tools/package.py "$kiwi_build_dir/kiwi-recovery.efi" \
+  --output "$kiwi_build_dir/recovery-vm"
+```
+
+The Secure Boot tests use disposable OVMF variables enrolled with a test certificate. Real firmware enrollment and physical Secure Boot hardware remain outside the lab profile.
 
 ## Section 4 USB, NVMe, and dual boot preview
 
@@ -26,7 +101,7 @@ Use `R <drive number>` from the same media to restore a missing Kiwi boot entry.
 | QEMU Q35 with transitional VirtIO networking | The Section 1 ARP and UDP fixture runs on an isolated virtual link. The preflight does not start network traffic |
 | Physical UEFI PCs, Windows, BitLocker, and Windows hibernation | No validated models or configurations yet. The Microsoft Basic Data partition in the QEMU test is an opaque fixture |
 
-The installer does not resize partitions or modify an existing EFI partition. Native input currently covers directly attached boot-protocol devices. USB hubs, native 4 KiB NVMe sectors, unusual GPT layouts, and Secure Boot signed media are outside the preview profile. ARM64 offers the Section 3 blank-drive installer and QEMU boot checkpoint.
+The installer does not resize partitions or modify an existing EFI partition. Native input currently covers directly attached boot-protocol devices. USB hubs, native 4 KiB NVMe sectors, unusual GPT layouts, and physical Secure Boot are outside the verified hardware profile. ARM64 offers the Section 3 blank-drive installer and QEMU boot checkpoint.
 
 ## Section 3 installer and virtual machines
 
@@ -38,7 +113,7 @@ The blank-drive mode accepts a dedicated blank drive or a matching interrupted i
 
 On x86-64 without a framebuffer, open the VM's serial console. Run `key-status` to check for a saved key. To enroll, type `enroll ` followed by the `ssh-ed25519` public-key line from your `.pub` file. The console saves the key to the writable Kiwi volume when explicitly requested. The saved key uses one of the eight entries on that volume. Remote SSH login and DHCP are future work.
 
-Validation covers QEMU guests with OVMF on x86-64 and AAVMF on ARM64. Direct Vultr custom-ISO boot, Parallels, Secure Boot signing, and physical hardware remain unverified. The shared-disk QEMU checks are described in Section 4. The ARM64 preview reaches its native kernel checkpoint. Its desktop, runtime input, storage, and networking drivers are future work.
+Validation covers QEMU guests with OVMF on x86-64 and AAVMF on ARM64. Direct Vultr custom-ISO boot, Parallels, and physical hardware remain unverified. Section 5 covers owner-signed Secure Boot media in OVMF. The shared-disk QEMU checks are described in Section 4. The ARM64 preview reaches its native kernel checkpoint. Its desktop, runtime input, storage, and networking drivers are future work.
 
 ## Section 2 desktop source build
 
@@ -55,7 +130,7 @@ The source build opens an original Kiwi workspace with a dock, searchable app la
 | Minimize, maximize or close | F10, F11, Alt+F4 |
 | Save or open a text file | Ctrl+S or Ctrl+O in Editor |
 
-**Files** lists entries on the small Kiwi data partition included in the packaged disk. **Editor** supports plain ASCII text up to 456 bytes per file. **Terminal** runs the built-in `help`, `ls`, `cat`, `echo`, `uptime`, and `clear` commands. **Settings** provides visible keyboard focus, three text sizes, high contrast, and reduced motion. These tools run inside the trusted shell. Loading third-party graphical programs into isolated processes is a later milestone.
+**Files** lists entries on the small Kiwi data partition included in the packaged disk. **Editor** supports plain ASCII text up to 456 bytes per file. **Terminal** runs the built-in `help`, `ls`, `cat`, `echo`, `uptime`, and `clear` commands. **Settings** provides visible keyboard focus, three text sizes, high contrast, and reduced motion. These tools run inside the trusted shell. The Section 6 SDK supports isolated native programs with a restricted result view and file-access broker.
 
 Attach the packaged image read-write to a disposable VM. Save a file, end the VM session, and attach that same disk again to reopen the file. The filesystem can store eight entries, including the preferences file. With a read-only disk, you can explore the shell and edit a draft in memory.
 

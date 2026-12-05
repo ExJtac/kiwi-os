@@ -12,9 +12,9 @@ mod shared;
 
 use core::{fmt::Write, panic::PanicInfo, ptr};
 use disk::SECTOR;
-use firmware::{Handle, SystemTable};
+use firmware::{console::Console, Handle, SystemTable};
 use layout::{Layout, Payload, JOURNAL_LBA};
-use platform::{Buffer, Console, Target, Targets, CHUNK};
+use platform::{Buffer, Target, Targets, CHUNK};
 
 enum Outcome {
     Installed,
@@ -113,7 +113,7 @@ fn install(
                 / 1_048_576,
             drive.sector
         );
-        console.identity(drive);
+        platform::identity(console, boot, drive);
         let _ = write!(console, " ({})", drive.bus());
         if !can_install(drive) {
             let _ = write!(
@@ -193,7 +193,7 @@ fn install(
         resume.unwrap_or_else(|| Layout::new(&payload, target.last, target.seed(system, boot)));
     scan(target, &payload, &layout, is_resume, buffer)?;
     let _ = write!(console, "Selected drive {}: ", index + 1);
-    console.identity(target);
+    platform::identity(console, boot, target);
     let _ = writeln!(console);
     if is_resume {
         let _ = writeln!(
@@ -283,7 +283,7 @@ fn shared_install(
         console,
         "Install alongside on drive {number}. Existing partitions:"
     );
-    console.identity(target);
+    platform::identity(console, boot, target);
     let _ = writeln!(console);
     table.describe(&mut *console);
     let _ = writeln!(

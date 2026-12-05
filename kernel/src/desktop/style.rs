@@ -5,6 +5,7 @@ pub struct Style {
     pub scale: usize,
     pub contrast: bool,
     pub reduced_motion: bool,
+    pub adaptive_motion: bool,
 }
 
 impl Style {
@@ -13,6 +14,7 @@ impl Style {
             scale: 0,
             contrast: false,
             reduced_motion: false,
+            adaptive_motion: false,
         }
     }
 

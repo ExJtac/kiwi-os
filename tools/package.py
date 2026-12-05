@@ -3,7 +3,9 @@
 import argparse
 from html import escape
 from pathlib import Path
+import struct
 import subprocess
+from zlib import crc32
 from shutil import copyfileobj, which
 import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -129,7 +131,7 @@ platform.addEventListener('change', filter);
     return page.replace("CATALOG_URL", CATALOG).replace("PROJECT_COUNT", str(len(entries))).replace("CARDS", "".join(cards))
 
 
-def boot_disk(image, disk, arch="x86_64"):
+def boot_disk(image, disk, arch="x86_64", app=None):
     with disk.open("xb") as stream:
         stream.truncate(DISK_BYTES)
 
@@ -151,6 +153,23 @@ def boot_disk(image, disk, arch="x86_64"):
     with disk.open("r+b") as stream:
         stream.seek(DATA_START * SECTOR_BYTES)
         stream.write(b"KIWIFS01")
+        if app is not None:
+            stream.seek((DATA_START + 1) * SECTOR_BYTES)
+            stream.write(inbox_record(app))
+
+
+def inbox_record(data):
+    if not 1 <= len(data) <= 456:
+        raise ValueError("Kiwi app packages must fit in a single volume record")
+    name = b"app.kapp"
+    sector = bytearray(SECTOR_BYTES)
+    sector[:8] = b"KIWIFILE"
+    struct.pack_into("<Q", sector, 8, 1)
+    struct.pack_into("<HB", sector, 20, len(data), len(name))
+    sector[24:24 + len(name)] = name
+    sector[56:56 + len(data)] = data
+    struct.pack_into("<I", sector, 16, crc32(sector))
+    return sector
 
 
 def main():
@@ -158,7 +177,11 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("--output", type=Path, required=True, help="Directory for the ZIP")
     parser.add_argument("--arch", choices=BOOT_FILE, default="x86_64")
+    parser.add_argument("--app", type=Path, help="Stage one offline signed Kiwi app")
     args = parser.parse_args()
+    if args.app and args.arch != "x86_64":
+        parser.error("The offline app runtime requires x86-64")
+    app = args.app.read_bytes() if args.app else None
     entries = load_snapshot(ROOT / "catalog/projects.tsv")
     if not entries:
         parser.error("The CAS-TX catalog is empty")
@@ -168,7 +191,7 @@ def main():
         parser.error(f"Package already exists: {archive}")
     with tempfile.TemporaryDirectory(prefix="kiwi-package-") as temporary:
         disk = Path(temporary) / f"Kiwi-OS-{args.arch}.img"
-        boot_disk(args.image.resolve(strict=True), disk, args.arch)
+        boot_disk(args.image.resolve(strict=True), disk, args.arch, app)
         staged = Path(temporary) / archive.name
         with ZipFile(staged, "x", compression=ZIP_DEFLATED, compresslevel=6) as bundle:
             bundle.write(disk, disk.name)

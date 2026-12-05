@@ -1,0 +1,4 @@
+[target.'cfg(target_os = "uefi")']
+# Keep firmware binaries on the portable Curve25519 backend, including on
+# CPUs and UEFI boot contexts without vector state suitable for AVX2.
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']

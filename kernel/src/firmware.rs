@@ -3,6 +3,9 @@
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 
+#[path = "firmware/console.rs"]
+pub mod console;
+
 #[path = "firmware/handoff.rs"]
 pub mod handoff;
 
@@ -91,7 +94,18 @@ pub struct BootServices {
     pub free_pool: unsafe extern "efiapi" fn(*mut c_void) -> usize,
     entries_before_handle: [usize; 9],
     pub handle_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> usize,
-    entries_before_exit: [usize; 9],
+    entries_before_load: [usize; 5],
+    pub load_image: unsafe extern "efiapi" fn(
+        u8,
+        Handle,
+        *const c_void,
+        *const c_void,
+        usize,
+        *mut Handle,
+    ) -> usize,
+    pub start_image: unsafe extern "efiapi" fn(Handle, *mut usize, *mut *mut u16) -> usize,
+    exit_image: usize,
+    pub unload_image: unsafe extern "efiapi" fn(Handle) -> usize,
     pub exit_boot_services: unsafe extern "efiapi" fn(Handle, usize) -> usize,
     pub get_next_monotonic_count: unsafe extern "efiapi" fn(*mut u64) -> usize,
     pub stall: unsafe extern "efiapi" fn(usize) -> usize,
@@ -115,6 +129,8 @@ const _: () = {
     assert!(offset_of!(RuntimeServices, set_variable) == 88);
     assert!(offset_of!(BootServices, get_memory_map) == 56);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
+    assert!(offset_of!(BootServices, load_image) == 200);
+    assert!(offset_of!(BootServices, start_image) == 208);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
     assert!(offset_of!(BootServices, stall) == 248);
     assert!(offset_of!(BootServices, locate_handle_buffer) == 312);

@@ -5,8 +5,14 @@ edition = "2021"
 rust-version = "1.85"
 publish = false
 
+[dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+
 [features]
 section1-probe = []
+privacy-probe = []
+recovery = []
 installer = []
 installer-interrupt = ["installer"]
 arm-preview = []
@@ -20,6 +26,11 @@ required-features = ["installer"]
 name = "kiwi-arm64"
 path = "src/arm/main.rs"
 required-features = ["arm-preview"]
+
+[[bin]]
+name = "kiwi-recovery"
+path = "src/recovery/main.rs"
+required-features = ["recovery"]
 
 [profile.dev]
 panic = "abort"

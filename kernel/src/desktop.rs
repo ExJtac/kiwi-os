@@ -1,6 +1,8 @@
 //! Kiwi's first native desktop. The shell owns focus, input routing and
 //! composition. Built-in system tools share its trusted process boundary.
 mod apps;
+mod privacy;
+mod sheets;
 mod style;
 mod text;
 mod windows;
@@ -19,8 +21,8 @@ use text::Text;
 use windows::{App, Control, Place, Windows, APPS, WORK};
 
 const TOP: Rect = Rect::new(24, 10, 912, 42);
-const LAUNCHER: Rect = Rect::new(260, 110, 440, 397);
-const QUICK: Rect = Rect::new(606, 61, 330, 202);
+const LAUNCHER: Rect = Rect::new(260, 88, 440, 436);
+const QUICK: Rect = Rect::new(577, 61, 359, 244);
 const INBOX: Rect = Rect::new(559, 61, 377, 187);
 const DOCK: Rect = Rect::new(162, 566, 636, 64);
 const DOCK_ITEMS: [Option<App>; 6] = [
@@ -56,6 +58,29 @@ struct KeyboardGesture {
     resize: bool,
 }
 
+/// Adapt the launch animation to measured in-memory frame times.
+#[derive(Default)]
+struct FrameTiming {
+    samples: u8,
+    mean: u64,
+}
+
+impl FrameTiming {
+    fn observe(&mut self, ticks: u64) {
+        let observed = ticks.min(16) * 16;
+        self.mean = if self.samples == 0 {
+            observed
+        } else {
+            (self.mean * 7 + observed) / 8
+        };
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn slow(&self) -> bool {
+        self.samples >= 8 && self.mean >= 32
+    }
+}
+
 struct Desktop<'a> {
     windows: Windows,
     apps: Apps<'a>,
@@ -72,6 +97,7 @@ struct Desktop<'a> {
     gesture: Option<Gesture>,
     keyboard_gesture: Option<KeyboardGesture>,
     animation: Option<(App, u64)>,
+    timing: FrameTiming,
 }
 
 pub fn run(screen: FrameBuffer, data: Option<Store<'_>>) -> ! {
@@ -96,6 +122,7 @@ pub fn run(screen: FrameBuffer, data: Option<Store<'_>>) -> ! {
         gesture: None,
         keyboard_gesture: None,
         animation: None,
+        timing: FrameTiming::default(),
     };
     let mut input = Input::new();
     let pointer = input.has_pointer();
@@ -125,6 +152,9 @@ pub fn run(screen: FrameBuffer, data: Option<Store<'_>>) -> ! {
             }
         }
         let now = interrupts::ticks();
+        let privacy_active =
+            desktop.windows.active() == Some(App::Privacy) && desktop.panel == Panel::None;
+        redraw |= desktop.apps.tick(now, privacy_active);
         let animating = desktop.animation.is_some();
         if desktop.animation.is_some_and(|(_, end)| now >= end) {
             desktop.animation = None;
@@ -134,7 +164,13 @@ pub fn run(screen: FrameBuffer, data: Option<Store<'_>>) -> ! {
             redraw = true;
         }
         if now != last_frame && (redraw || animating) {
+            let started = interrupts::ticks();
             desktop.draw(&mut canvas, pointer, now);
+            if desktop.style.adaptive_motion {
+                desktop
+                    .timing
+                    .observe(interrupts::ticks().wrapping_sub(started));
+            }
             redraw = false;
             last_frame = now;
         }
@@ -148,7 +184,10 @@ impl Desktop<'_> {
         self.windows.focus(app);
         self.panel = Panel::None;
         self.dock_focus = None;
-        self.animation = if opening && !self.style.reduced_motion {
+        self.animation = if opening
+            && !self.style.reduced_motion
+            && !(self.style.adaptive_motion && self.timing.slow())
+        {
             Some((app, interrupts::ticks() + 12))
         } else {
             None
@@ -167,7 +206,13 @@ impl Desktop<'_> {
                 serial::line("Kiwi OS: view apps");
                 self.apps.announce_project();
             }
-            App::Privacy => serial::line("Kiwi OS: view privacy"),
+            App::Privacy => {
+                serial::line("Kiwi OS: view privacy");
+                if let Err(message) = self.apps.refresh_files() {
+                    self.notice(message);
+                }
+            }
+            App::Sheets => self.apps.open_sheets(),
             App::Files => {
                 if let Err(message) = self.apps.refresh_files() {
                     self.notice(message);
@@ -222,6 +267,15 @@ impl Desktop<'_> {
                     "Kiwi OS: reduced motion off"
                 }
             }
+            3 => {
+                self.style.adaptive_motion = !self.style.adaptive_motion;
+                self.timing = FrameTiming::default();
+                if self.style.adaptive_motion {
+                    "Kiwi OS: local performance tuning on"
+                } else {
+                    "Kiwi OS: local performance tuning off"
+                }
+            }
             _ => return,
         };
         if let Err(message) = self.apps.write_preferences(self.style) {
@@ -252,11 +306,18 @@ impl Desktop<'_> {
     }
 
     fn close(&mut self, app: App) {
+        if app == App::Sheets && self.apps.sheets.has_unsaved() {
+            self.notice("Save your spreadsheet before closing it.");
+            return;
+        }
         if app == App::Editor && self.apps.document.dirty {
             self.windows.hide(app);
             log_app("window minimized ", app);
             self.notice("Draft kept in Editor for this session.");
         } else {
+            if app == App::Privacy {
+                self.apps.privacy.stop();
+            }
             self.windows.close(app);
             log_app("window closed ", app);
         }
@@ -282,6 +343,10 @@ impl Desktop<'_> {
     }
 
     fn key(&mut self, key: Key) {
+        if self.windows.active() == Some(App::Privacy) && self.apps.privacy.asking() {
+            let _ = self.apps.key(App::Privacy, key);
+            return;
+        }
         if self.gesture.is_some() {
             self.gesture = None;
         }
@@ -353,6 +418,13 @@ impl Desktop<'_> {
             Code::Function(6) => return self.show(App::Settings),
             Code::Function(7) => return self.toggle_panel(Panel::Quick),
             Code::Function(8) => return self.toggle_panel(Panel::Inbox),
+            Code::Function(9) => return self.show(App::Sheets),
+            Code::Escape
+                if self.windows.active() == Some(App::Sheets) && self.apps.sheets.editing() =>
+            {
+                let _ = self.apps.key(App::Sheets, key);
+                return;
+            }
             Code::Escape if self.panel != Panel::None => {
                 self.panel = Panel::None;
                 return;
@@ -367,8 +439,8 @@ impl Desktop<'_> {
         if self.panel == Panel::Quick {
             match key.code {
                 Code::Up => self.quick_row = self.quick_row.saturating_sub(1),
-                Code::Down => self.quick_row = (self.quick_row + 1).min(2),
-                Code::Tab => self.quick_row = (self.quick_row + if key.shift { 2 } else { 1 }) % 3,
+                Code::Down => self.quick_row = (self.quick_row + 1).min(3),
+                Code::Tab => self.quick_row = (self.quick_row + if key.shift { 3 } else { 1 }) % 4,
                 Code::Enter | Code::Space => self.toggle_setting(self.quick_row),
                 _ => {}
             }
@@ -536,6 +608,16 @@ impl Desktop<'_> {
     }
 
     fn click(&mut self, point: Point) {
+        if self.windows.active() == Some(App::Privacy) && self.apps.privacy.asking() {
+            let window = self.windows.get(App::Privacy);
+            self.apps.click(
+                App::Privacy,
+                Control::Content.bounds(window.bounds()),
+                point,
+                self.style,
+            );
+            return;
+        }
         self.keyboard_gesture = None;
         self.dock_focus = None;
         if quick_button().contains(point) {
@@ -568,7 +650,7 @@ impl Desktop<'_> {
                     }
                 }
                 Panel::Quick if QUICK.contains(point) => {
-                    for index in 0..3 {
+                    for index in 0..4 {
                         if settings_row(QUICK, index).contains(point) {
                             self.quick_row = index;
                             self.toggle_setting(index);
@@ -929,6 +1011,7 @@ fn app_icon(app: App) -> Icon {
         App::Settings => Icon::Dial,
         App::Catalog => Icon::Layers,
         App::Privacy => Icon::Shield,
+        App::Sheets => Icon::Grid,
     }
 }
 fn log_app(action: &str, app: App) {

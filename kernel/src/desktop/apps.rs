@@ -1,4 +1,6 @@
 use super::{
+    privacy::Privacy,
+    sheets::{self, Sheets},
     style::{button, label, Icon, Style},
     text::Text,
     windows::App,
@@ -15,7 +17,6 @@ use core::fmt::Write;
 const CATALOG: &str = include_str!("../../../catalog/projects.tsv");
 const PREFS: &str = "kiwi-prefs.cfg";
 const DEFAULT_NAME: &str = "notes.txt";
-const NORMAL_TEXT: &str = "Plain text, saved to the Kiwi data volume.";
 const EMPTY_VOLUME: &str = "Attach a Kiwi data volume to save files.";
 
 pub enum Action {
@@ -31,18 +32,23 @@ pub struct Apps<'a> {
     selected: usize,
     project: usize,
     pub document: Document,
+    pub privacy: Privacy,
+    pub sheets: Sheets,
     terminal: Terminal,
     pub settings_row: usize,
 }
 
 impl<'a> Apps<'a> {
-    pub fn new(data: Option<Store<'a>>) -> Self {
+    pub fn new(mut data: Option<Store<'a>>) -> Self {
+        let privacy = Privacy::new(data.as_mut());
         let mut apps = Self {
             data,
             files: [None; MAX_FILES],
             selected: 0,
             project: 0,
             document: Document::new(),
+            privacy,
+            sheets: Sheets::new(),
             terminal: Terminal::new(),
             settings_row: 0,
         };
@@ -54,7 +60,8 @@ impl<'a> Apps<'a> {
         let mut result = Style::new();
         let mut scratch = [0; MAX_FILE_BYTES];
         if let Some(store) = self.data.as_mut() {
-            if store.read(PREFS, &mut scratch) == Ok(Some(3))
+            let result_length = store.read(PREFS, &mut scratch);
+            if matches!(result_length, Ok(Some(3 | 4)))
                 && scratch[0] < 3
                 && scratch[1] < 2
                 && scratch[2] < 2
@@ -62,6 +69,7 @@ impl<'a> Apps<'a> {
                 result.scale = usize::from(scratch[0]);
                 result.contrast = scratch[1] != 0;
                 result.reduced_motion = scratch[2] != 0;
+                result.adaptive_motion = result_length == Ok(Some(4)) && scratch[3] == 1;
             }
         }
         result
@@ -72,14 +80,13 @@ impl<'a> Apps<'a> {
         if !data.writable() {
             return Err("Settings changed for this session. The disk is read-only.");
         }
-        data.write(
-            PREFS,
-            &[
-                style.scale as u8,
-                u8::from(style.contrast),
-                u8::from(style.reduced_motion),
-            ],
-        )
+        let bytes = [
+            style.scale as u8,
+            u8::from(style.contrast),
+            u8::from(style.reduced_motion),
+            u8::from(style.adaptive_motion),
+        ];
+        data.write(PREFS, &bytes[..if style.adaptive_motion { 4 } else { 3 }])
     }
 
     pub fn refresh_files(&mut self) -> Result<(), &'static str> {
@@ -89,12 +96,13 @@ impl<'a> Apps<'a> {
                 data.list()?
                     .into_iter()
                     .flatten()
-                    .filter(|file| file.name() != PREFS),
+                    .filter(|file| crate::privacy::shareable(file.name())),
             ) {
                 *next = Some(file);
             }
         }
         self.selected = self.selected.min(self.file_count().saturating_sub(1));
+        self.privacy.refresh(&self.files);
         Ok(())
     }
 
@@ -125,6 +133,9 @@ impl<'a> Apps<'a> {
         let Some(file) = self.files[self.selected] else {
             return Action::None;
         };
+        if file.name() == sheets::FILE {
+            return Action::Open(App::Sheets);
+        }
         if self.document.dirty && self.document.name.as_str() != file.name() {
             return Action::Notice("Save the current document before opening another file.");
         }
@@ -170,7 +181,7 @@ impl<'a> Apps<'a> {
 
     pub fn save(&mut self) -> Action {
         let name = self.document.name.as_str();
-        if name == PREFS || name.is_empty() {
+        if !crate::privacy::shareable(name) || name.is_empty() {
             return Action::Notice("Enter a valid file name first.");
         }
         if self.files.iter().flatten().any(|file| file.name() == name)
@@ -194,6 +205,14 @@ impl<'a> Apps<'a> {
             }
             Err(message) => Action::Notice(message),
         }
+    }
+
+    pub fn open_sheets(&mut self) {
+        self.sheets.open(self.data.as_mut());
+    }
+
+    pub fn tick(&mut self, now: u64, privacy_active: bool) -> bool {
+        self.privacy.tick(now, privacy_active, self.data.as_mut())
     }
 
     pub fn key(&mut self, app: App, key: Key) -> Action {
@@ -240,11 +259,11 @@ impl<'a> Apps<'a> {
                     Action::None
                 }
                 Code::Down => {
-                    self.settings_row = (self.settings_row + 1).min(2);
+                    self.settings_row = (self.settings_row + 1).min(3);
                     Action::None
                 }
                 Code::Tab => {
-                    self.settings_row = (self.settings_row + if key.shift { 2 } else { 1 }) % 3;
+                    self.settings_row = (self.settings_row + if key.shift { 3 } else { 1 }) % 4;
                     Action::None
                 }
                 Code::Enter | Code::Space => Action::Settings(self.settings_row),
@@ -263,8 +282,20 @@ impl<'a> Apps<'a> {
                 }
                 _ => Action::None,
             },
-            App::Privacy if key.code == Code::Left => Action::Open(App::Catalog),
-            App::Privacy if key.code == Code::Right => Action::Open(App::Home),
+            App::Privacy if key.code == Code::Left && !self.privacy.asking() => {
+                Action::Open(App::Catalog)
+            }
+            App::Privacy if key.code == Code::Right && !self.privacy.asking() => {
+                Action::Open(App::Home)
+            }
+            App::Sheets => {
+                self.sheets.key(key, self.data.as_mut());
+                Action::None
+            }
+            App::Privacy => {
+                self.privacy.key(key, self.data.as_mut());
+                Action::None
+            }
             _ => Action::None,
         }
     }
@@ -306,7 +337,7 @@ impl<'a> Apps<'a> {
                 }
             }
             App::Settings => {
-                for index in 0..3 {
+                for index in 0..4 {
                     if settings_row(body, index).contains(point) {
                         self.settings_row = index;
                         return Action::Settings(index);
@@ -322,6 +353,14 @@ impl<'a> Apps<'a> {
                         break;
                     }
                 }
+                Action::None
+            }
+            App::Sheets => {
+                self.sheets.click(body, point, self.data.as_mut());
+                Action::None
+            }
+            App::Privacy => {
+                self.privacy.click(body, point, self.data.as_mut());
                 Action::None
             }
             _ => Action::None,
@@ -547,25 +586,8 @@ impl<'a> Apps<'a> {
                     p.quiet,
                 );
             }
-            App::Privacy => {
-                heading(canvas, "Privacy");
-                for (row, text) in [
-                    "Kiwi sends no telemetry.",
-                    "Files stay on your local Kiwi volume.",
-                    "App permissions are a future feature.",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    label(
-                        canvas,
-                        Rect::new(interior.x, body.y + 54 + row as i32 * 32, interior.w, 30),
-                        text,
-                        style.font(14, false),
-                        p.quiet,
-                    );
-                }
-            }
+            App::Privacy => self.privacy.draw(canvas, body, style, active),
+            App::Sheets => self.sheets.draw(canvas, body, style, active),
         }
     }
 }
@@ -587,6 +609,10 @@ pub fn draw_settings(canvas: &mut Canvas, body: Rect, style: Style, focused: Opt
         (
             "Reduce motion",
             if style.reduced_motion { "On" } else { "Off" },
+        ),
+        (
+            "Local performance tuning",
+            if style.adaptive_motion { "On" } else { "Off" },
         ),
     ];
     for (index, (name, state)) in settings.into_iter().enumerate() {
@@ -793,17 +819,24 @@ impl Document {
             style.palette(),
             focused(DocumentField::Body),
         );
-        let message = if !writable {
-            "Saving needs a writable Kiwi volume."
+        let mut status = Text::<96>::empty();
+        let _ = write!(
+            status,
+            "{} words  |  {} characters",
+            self.body.as_str().split_ascii_whitespace().count(),
+            self.body.bytes().len()
+        );
+        let _ = status.write_str(if !writable {
+            "  |  Needs a writable volume"
         } else if self.dirty {
-            "Unsaved changes     Ctrl+S to save"
+            "  |  Unsaved changes"
         } else {
-            NORMAL_TEXT
-        };
+            ""
+        });
         label(
             canvas,
             Rect::new(paper.x, paper.bottom() + 4, paper.w, 28),
-            message,
+            status.as_str(),
             style.font(14, false),
             p.quiet,
         );

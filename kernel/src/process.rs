@@ -1,6 +1,7 @@
 //! Small single-core scheduler. A process owns its address space, CPU state,
 //! and one bounded mailbox. The initial raw-image ABI uses one code page,
 //! one stack page, and register-only system calls through interrupt 0x80.
+use crate::storage::MAX_FILE_BYTES;
 use crate::x86::{
     interrupts::{self, FloatingPoint, Frame},
     memory::{self, AddressSpace, USER_ENTRY, USER_STACK},
@@ -13,7 +14,14 @@ const SEND: u64 = 1;
 const RECEIVE: u64 = 2;
 const EXIT: u64 = 3;
 
-static mut ACTIVE: *mut Scheduler = core::ptr::null_mut();
+#[derive(Clone, Copy)]
+enum Running {
+    Kernel,
+    Reference(*mut Scheduler),
+    Application(*mut Application),
+}
+
+static mut ACTIVE: Running = Running::Kernel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -75,12 +83,12 @@ impl Scheduler {
         self.running = first;
         // The kernel stack is suspended while this pointer is live. Only
         // interrupt gates enter the scheduler, with interrupts masked.
-        unsafe { ACTIVE = self };
+        unsafe { ACTIVE = Running::Reference(self) };
         let task = self.tasks[first].as_ref().unwrap();
         unsafe {
             memory::activate(task.space.root());
             interrupts::kiwi_run_user(&task.frame, &task.fp);
-            ACTIVE = core::ptr::null_mut();
+            ACTIVE = Running::Kernel;
         }
     }
 
@@ -161,8 +169,130 @@ impl Scheduler {
 }
 
 pub fn dispatch(frame: &mut Frame, fp: &mut FloatingPoint) -> bool {
-    let scheduler = unsafe { ACTIVE.as_mut() }.expect("user interrupt without an active scheduler");
-    scheduler.event(frame, fp)
+    // Only the boot CPU can switch active tasks. Every entry into dispatch
+    // comes through an interrupt gate while kernel interrupts are masked.
+    unsafe {
+        match ACTIVE {
+            Running::Reference(scheduler) => (&mut *scheduler).event(frame, fp),
+            Running::Application(process) => (&mut *process).event(frame, fp),
+            Running::Kernel => crate::fail("user interrupt without an active process"),
+        }
+    }
+}
+
+const REQUEST: u64 = 16;
+const READ_BYTE: u64 = 17;
+const REPORT: u64 = 18;
+const MAX_SLICES: u8 = 30;
+const UNAVAILABLE: u64 = u64::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppEvent {
+    Ready,
+    Request(u64),
+    Report(u64),
+    Finished(u64),
+    Fault,
+    TimedOut,
+}
+
+pub struct Application {
+    space: AddressSpace,
+    frame: Frame,
+    fp: FloatingPoint,
+    state: AppEvent,
+    file: [u8; MAX_FILE_BYTES],
+    granted: Option<usize>,
+    slices: u8,
+}
+
+impl Application {
+    pub fn new(image: &[u8]) -> Option<Self> {
+        Some(Self {
+            space: AddressSpace::new(image)?,
+            frame: Frame::user(USER_ENTRY, USER_STACK),
+            fp: FloatingPoint::new(),
+            state: AppEvent::Ready,
+            file: [0; MAX_FILE_BYTES],
+            granted: None,
+            slices: 0,
+        })
+    }
+
+    pub fn run(&mut self) -> AppEvent {
+        if self.state != AppEvent::Ready {
+            return self.state;
+        }
+        interrupts::disable();
+        // The shell owns this Application for the entire synchronous slice.
+        // Any return from the user task restores the kernel page table first.
+        unsafe {
+            ACTIVE = Running::Application(self);
+            memory::activate(self.space.root());
+            interrupts::kiwi_run_user(&self.frame, &self.fp);
+            ACTIVE = Running::Kernel;
+        }
+        interrupts::enable();
+        self.state
+    }
+
+    pub fn reply(&mut self, contents: Option<&[u8]>) {
+        if !matches!(self.state, AppEvent::Request(_)) {
+            return;
+        }
+        self.file.fill(0);
+        self.granted = None;
+        if matches!(self.state, AppEvent::Request(1)) {
+            if let Some(contents) = contents.filter(|bytes| bytes.len() <= self.file.len()) {
+                self.file[..contents.len()].copy_from_slice(contents);
+                self.granted = Some(contents.len());
+            }
+        }
+        self.frame.rax = self.granted.map_or(UNAVAILABLE, |length| length as u64);
+        self.state = AppEvent::Ready;
+    }
+
+    fn event(&mut self, frame: &mut Frame, fp: &mut FloatingPoint) -> bool {
+        self.state = match frame.vector {
+            interrupts::CLOCK => {
+                self.slices += 1;
+                if self.slices >= MAX_SLICES {
+                    AppEvent::TimedOut
+                } else {
+                    AppEvent::Ready
+                }
+            }
+            interrupts::SYSCALL => match frame.rax {
+                REQUEST => {
+                    self.file.fill(0);
+                    self.granted = None;
+                    AppEvent::Request(frame.rdi)
+                }
+                READ_BYTE => {
+                    frame.rax = self
+                        .granted
+                        .filter(|length| frame.rdi < *length as u64)
+                        .map_or(UNAVAILABLE, |_| u64::from(self.file[frame.rdi as usize]));
+                    return true;
+                }
+                REPORT => {
+                    frame.rax = 0;
+                    AppEvent::Report(frame.rdi)
+                }
+                EXIT => AppEvent::Finished(frame.rdi),
+                _ => {
+                    // Reference IPC and every other kernel service are private.
+                    frame.rax = UNAVAILABLE;
+                    return true;
+                }
+            },
+            _ => AppEvent::Fault,
+        };
+        self.frame = *frame;
+        self.fp = *fp;
+        unsafe { memory::restore_kernel() };
+        false
+    }
 }
 
 // These tiny reference programs exercise the same ABI as future native

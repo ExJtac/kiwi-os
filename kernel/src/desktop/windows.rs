@@ -17,9 +17,10 @@ pub enum App {
     Settings,
     Catalog,
     Privacy,
+    Sheets,
 }
 
-pub const APPS: [App; 7] = [
+pub const APPS: [App; 8] = [
     App::Home,
     App::Files,
     App::Editor,
@@ -27,6 +28,7 @@ pub const APPS: [App; 7] = [
     App::Settings,
     App::Catalog,
     App::Privacy,
+    App::Sheets,
 ];
 
 impl App {
@@ -39,6 +41,7 @@ impl App {
             Self::Settings => "Settings",
             Self::Catalog => "CAS-TX apps",
             Self::Privacy => "Privacy",
+            Self::Sheets => "Kiwi Sheets",
         }
     }
 
@@ -46,11 +49,12 @@ impl App {
         match self {
             Self::Home => "Return to the workspace",
             Self::Files => "Browse files on the Kiwi volume",
-            Self::Editor => "Write and save plain text",
+            Self::Editor => "Writer and plain-text documents",
             Self::Terminal => "Use the Kiwi command line",
             Self::Settings => "Adjust the desktop and accessibility",
             Self::Catalog => "Browse the offline CAS-TX catalog",
-            Self::Privacy => "See the current privacy controls",
+            Self::Privacy => "Control what isolated apps can access",
+            Self::Sheets => "Edit cells, calculate formulas and export CSV",
         }
     }
 
@@ -63,6 +67,7 @@ impl App {
             Self::Settings => Rect::new(212, 91, 613, 437),
             Self::Catalog => Rect::new(104, 87, 752, 448),
             Self::Privacy => Rect::new(229, 143, 619, 330),
+            Self::Sheets => Rect::new(132, 102, 721, 422),
         }
     }
 }
