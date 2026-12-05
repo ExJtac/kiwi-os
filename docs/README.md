@@ -29,9 +29,49 @@ Use the separate recovery image to check signed system releases from a firmware-
 | Executable format | Kiwi status |
 | --- | --- |
 | Signed x86-64 Kiwi ABI 1 package | Runs offline in a separate process with brokered file access |
-| Windows PE, Linux ELF, macOS Mach-O | Compatibility runtimes and individual app validation are pending |
+| Debian amd64 static BusyBox ELF | The optional Linux pilot runs `wc -w` on a user-approved local file |
+| Other Linux apps, Windows PE, macOS Mach-O | Compatibility and app validation are pending |
 
 The CAS-TX catalog remains available as an offline project and download index. Its Windows, Linux, and macOS download links are for those host systems.
+
+### Linux compatibility pilot
+
+The optional x86-64 pilot runs the unmodified Debian amd64 `busybox-static` package **1:1.37.0-6+b9**. Its executable has SHA-256 `7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd`. The repository provides the Kiwi loader and build instructions. Debian provides the executable and corresponding source. [Debian package and source](https://packages.debian.org/trixie/busybox-static)
+
+Save a text file in **Editor**, open **Privacy**, select the file, and choose **BusyBox wc** or press **L**. Kiwi shows which file the app wants. **Allow once** passes a read-only snapshot to `busybox wc -w` as standard input. **Block** gives the program no file data. Kiwi displays the word count returned by BusyBox. The reference data volume holds up to 456 bytes per file. The app receives a fixed argument list and a small set of Linux system calls. Arbitrary file paths, networking, process creation, dynamic libraries, and other BusyBox applets are outside the pilot.
+
+The tested machine is x86-64 QEMU Q35 with OVMF, 512 MiB of RAM, and `-cpu qemu64,+rdrand`. Kiwi needs the 4–6 MiB address window available during UEFI boot and uses RDRAND for the Linux startup stack.
+
+Build on a machine with the existing Kiwi build dependencies, Debian's package tools, and access to the Debian **trixie** amd64 package.
+
+```sh
+kiwi_build_dir=$(mktemp -d)
+(
+  cd "$kiwi_build_dir"
+  apt-get download 'busybox-static:amd64=1:1.37.0-6+b9'
+  dpkg-deb -x ./busybox-static_*_amd64.deb debian
+)
+busybox_elf="$kiwi_build_dir/debian/usr/bin/busybox"
+KIWI_LINUX_BUSYBOX="$busybox_elf" CARGO_TARGET_DIR="$kiwi_build_dir/build" \
+  cargo build --manifest-path kernel/Cargo.toml --locked --release \
+  --target x86_64-unknown-uefi --features linux-pilot --bin kiwi
+python3 -B tools/package.py "$kiwi_build_dir/build/x86_64-unknown-uefi/release/kiwi.efi" \
+  --output "$kiwi_build_dir/pilot"
+```
+
+The end-to-end regression tests use GNU x86-64 binutils and a separate fixture build. The fixture checks that ambient file and network calls are unavailable and that a fault in the Linux process leaves the desktop running.
+
+```sh
+python3 -B tests/linux_pilot.py --write-fault-fixture "$kiwi_build_dir/fault.elf"
+KIWI_LINUX_BUSYBOX="$busybox_elf" KIWI_LINUX_FAULT_FIXTURE="$kiwi_build_dir/fault.elf" \
+  CARGO_TARGET_DIR="$kiwi_build_dir/test-build" cargo build \
+  --manifest-path kernel/Cargo.toml --locked --release \
+  --target x86_64-unknown-uefi --features linux-pilot-probe --bin kiwi
+python3 -B tools/package.py "$kiwi_build_dir/test-build/x86_64-unknown-uefi/release/kiwi.efi" \
+  --output "$kiwi_build_dir/test-pilot"
+python3 -B tests/linux_pilot.py \
+  --package "$kiwi_build_dir/test-pilot/Kiwi-OS-0.2.0-x86_64-UEFI.zip"
+```
 
 ### Native app ABI 1
 

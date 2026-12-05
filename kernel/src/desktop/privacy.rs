@@ -14,6 +14,23 @@ use crate::{
 };
 use core::fmt::Write;
 
+#[derive(Clone, Copy)]
+enum Command {
+    Run,
+    #[cfg(feature = "linux-pilot")]
+    BusyBox,
+    Revoke,
+    Inspect,
+}
+
+const ACTIONS: &[(Command, &str)] = &[
+    (Command::Run, "Run app"),
+    #[cfg(feature = "linux-pilot")]
+    (Command::BusyBox, "BusyBox wc"),
+    (Command::Revoke, "Revoke saved"),
+    (Command::Inspect, "Check integrity"),
+];
+
 #[cfg(not(feature = "privacy-probe"))]
 const DAY: u64 = interrupts::FREQUENCY * 86_400;
 #[cfg(feature = "privacy-probe")]
@@ -48,7 +65,7 @@ pub struct Privacy {
     integrity: &'static str,
     next_scan: u64,
     action: Option<u64>,
-    builtin: bool,
+    word_count: bool,
     focus: usize,
 }
 
@@ -66,7 +83,7 @@ impl Privacy {
             integrity: "No offline package loaded.",
             next_scan: DAY,
             action: None,
-            builtin: false,
+            word_count: false,
             focus: 0,
         };
         privacy.scan(store);
@@ -128,6 +145,10 @@ impl Privacy {
                 self.selected = (self.selected + 1).min(self.file_count().saturating_sub(1))
             }
             Code::Enter | Code::Character(b'r' | b'R') => self.start(store),
+            #[cfg(feature = "linux-pilot")]
+            Code::Character(b'l' | b'L') => self.start_linux(),
+            #[cfg(feature = "linux-pilot-probe")]
+            Code::Character(b'k' | b'K') => self.start_linux_fault(),
             Code::Character(b'v' | b'V') => self.revoke(store),
             Code::Character(b'i' | b'I') => self.scan(store),
             _ => {}
@@ -143,12 +164,14 @@ impl Privacy {
                 }
             }
         } else {
-            for index in 0..3 {
-                if option_rect(body, index, 3).contains(point) {
-                    match index {
-                        0 => self.start(store),
-                        1 => self.revoke(store),
-                        _ => self.scan(store),
+            for (index, &(command, _)) in ACTIONS.iter().enumerate() {
+                if option_rect(body, index, ACTIONS.len() as i32).contains(point) {
+                    match command {
+                        Command::Run => self.start(store),
+                        #[cfg(feature = "linux-pilot")]
+                        Command::BusyBox => self.start_linux(),
+                        Command::Revoke => self.revoke(store),
+                        Command::Inspect => self.scan(store),
                     }
                     return;
                 }
@@ -204,7 +227,7 @@ impl Privacy {
         let signed = store
             .as_deref_mut()
             .map_or(Ok(None), |store| store.read(package::INBOX, &mut bytes));
-        self.builtin = matches!(signed, Ok(None));
+        self.word_count = matches!(signed, Ok(None));
         let (name, identity, declared, process) = match signed {
             Ok(None) => {
                 if file.is_none() {
@@ -234,11 +257,60 @@ impl Privacy {
                 return;
             }
         };
-        self.app = Text::new(name);
         let Some(code) = process else {
             self.fail("The app could not be started.");
             return;
         };
+        self.launch(name, code, identity, declared, file);
+    }
+
+    #[cfg(feature = "linux-pilot")]
+    fn start_linux(&mut self) {
+        if self.state == State::Running {
+            return;
+        }
+        let Some(file) = self.files[self.selected] else {
+            self.message = "Save a document and select it to use BusyBox wc.";
+            return;
+        };
+        self.stop();
+        match Application::busybox() {
+            Ok((code, identity)) => {
+                self.word_count = true;
+                self.launch(
+                    crate::linux::LABEL,
+                    code,
+                    identity,
+                    package::READ_FILE,
+                    Some(file),
+                );
+                serial::line("Kiwi OS: reviewed Linux BusyBox ready for file consent");
+            }
+            Err(reason) => self.fail(reason),
+        }
+    }
+
+    #[cfg(feature = "linux-pilot-probe")]
+    fn start_linux_fault(&mut self) {
+        if self.state == State::Running {
+            return;
+        }
+        self.stop();
+        match Application::linux_fault_fixture() {
+            Ok(code) => self.launch("Linux fault fixture", code, [0; 32], 0, None),
+            Err(reason) => self.fail(reason),
+        }
+    }
+
+    fn launch(
+        &mut self,
+        name: &str,
+        code: Application,
+        identity: Identity,
+        declared: u16,
+        file: Option<FileName>,
+    ) {
+        self.app = Text::new(name);
         self.run = Some(Run {
             code,
             app: identity,
@@ -461,8 +533,8 @@ impl Privacy {
         }
         let mut details = Text::<112>::empty();
         match self.state {
-            State::Result(value) if self.builtin => {
-                let _ = write!(details, "Document Inspector counted {value} words.");
+            State::Result(value) if self.word_count => {
+                let _ = write!(details, "{} counted {value} words.", self.app.as_str());
             }
             State::Result(value) => {
                 let _ = write!(details, "{} returned {value}", self.app.as_str());
@@ -483,11 +555,14 @@ impl Privacy {
         }
         text(canvas, body.h - 96, details.as_str(), false);
         text(canvas, body.h - 75, self.integrity, false);
-        for (index, name) in ["Run app", "Revoke saved", "Check integrity"]
-            .into_iter()
-            .enumerate()
-        {
-            button(canvas, option_rect(body, index, 3), name, style, false);
+        for (index, &(_, name)) in ACTIONS.iter().enumerate() {
+            button(
+                canvas,
+                option_rect(body, index, ACTIONS.len() as i32),
+                name,
+                style,
+                false,
+            );
         }
     }
 }

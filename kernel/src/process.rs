@@ -196,8 +196,24 @@ pub enum AppEvent {
     TimedOut,
 }
 
+enum Space {
+    Kiwi(AddressSpace),
+    #[cfg(feature = "linux-pilot")]
+    Linux(crate::linux::Process),
+}
+
+impl Space {
+    fn root(&self) -> usize {
+        match self {
+            Self::Kiwi(space) => space.root(),
+            #[cfg(feature = "linux-pilot")]
+            Self::Linux(process) => process.root(),
+        }
+    }
+}
+
 pub struct Application {
-    space: AddressSpace,
+    space: Space,
     frame: Frame,
     fp: FloatingPoint,
     state: AppEvent,
@@ -208,15 +224,42 @@ pub struct Application {
 
 impl Application {
     pub fn new(image: &[u8]) -> Option<Self> {
-        Some(Self {
-            space: AddressSpace::new(image)?,
-            frame: Frame::user(USER_ENTRY, USER_STACK),
+        Some(Self::with_space(
+            Space::Kiwi(AddressSpace::new(image)?),
+            Frame::user(USER_ENTRY, USER_STACK),
+            AppEvent::Ready,
+        ))
+    }
+
+    #[cfg(feature = "linux-pilot")]
+    pub fn busybox() -> Result<(Self, crate::package::Identity), &'static str> {
+        let (process, frame, identity) = crate::linux::Process::busybox()?;
+        Ok((
+            Self::with_space(Space::Linux(process), frame, AppEvent::Request(1)),
+            identity,
+        ))
+    }
+
+    #[cfg(feature = "linux-pilot-probe")]
+    pub fn linux_fault_fixture() -> Result<Self, &'static str> {
+        let (process, frame) = crate::linux::Process::fault_fixture()?;
+        Ok(Self::with_space(
+            Space::Linux(process),
+            frame,
+            AppEvent::Ready,
+        ))
+    }
+
+    fn with_space(space: Space, frame: Frame, state: AppEvent) -> Self {
+        Self {
+            space,
+            frame,
+            state,
             fp: FloatingPoint::new(),
-            state: AppEvent::Ready,
             file: [0; MAX_FILE_BYTES],
             granted: None,
             slices: 0,
-        })
+        }
     }
 
     pub fn run(&mut self) -> AppEvent {
@@ -227,9 +270,17 @@ impl Application {
         // The shell owns this Application for the entire synchronous slice.
         // Any return from the user task restores the kernel page table first.
         unsafe {
+            #[cfg(feature = "linux-pilot")]
+            if let Space::Linux(process) = &self.space {
+                crate::linux::set_fs(process.fs());
+            }
             ACTIVE = Running::Application(self);
             memory::activate(self.space.root());
             interrupts::kiwi_run_user(&self.frame, &self.fp);
+            #[cfg(feature = "linux-pilot")]
+            if matches!(self.space, Space::Linux(_)) {
+                crate::linux::set_fs(0);
+            }
             ACTIVE = Running::Kernel;
         }
         interrupts::enable();
@@ -253,7 +304,17 @@ impl Application {
     }
 
     fn event(&mut self, frame: &mut Frame, fp: &mut FloatingPoint) -> bool {
-        self.state = match frame.vector {
+        #[cfg(feature = "linux-pilot")]
+        if frame.vector != interrupts::CLOCK {
+            if let Space::Linux(process) = &mut self.space {
+                let input = self.granted.map(|length| &self.file[..length]);
+                let Some(next) = process.dispatch(frame, input) else {
+                    return true;
+                };
+                return self.finish_slice(frame, fp, next);
+            }
+        }
+        let next = match frame.vector {
             interrupts::CLOCK => {
                 self.slices += 1;
                 if self.slices >= MAX_SLICES {
@@ -288,6 +349,11 @@ impl Application {
             },
             _ => AppEvent::Fault,
         };
+        self.finish_slice(frame, fp, next)
+    }
+
+    fn finish_slice(&mut self, frame: &Frame, fp: &FloatingPoint, next: AppEvent) -> bool {
+        self.state = next;
         self.frame = *frame;
         self.fp = *fp;
         unsafe { memory::restore_kernel() };

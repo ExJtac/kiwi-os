@@ -12,6 +12,8 @@ sha2 = { version = "=0.10.9", default-features = false }
 [features]
 section1-probe = []
 privacy-probe = []
+linux-pilot = []
+linux-pilot-probe = ["linux-pilot"]
 recovery = []
 installer = []
 installer-interrupt = ["installer"]

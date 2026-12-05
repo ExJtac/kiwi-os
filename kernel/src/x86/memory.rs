@@ -4,6 +4,9 @@ use crate::firmware::handoff::MemoryMap;
 use core::arch::{asm, x86_64::__cpuid};
 use core::ptr::{addr_of_mut, copy_nonoverlapping, write_bytes};
 
+#[cfg(feature = "linux-pilot")]
+pub mod linux;
+
 pub const PAGE: usize = 4096;
 pub const IDENTITY_END: usize = 1 << 32;
 const FRAME_COUNT: usize = IDENTITY_END / PAGE;
@@ -34,13 +37,22 @@ pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
     if capabilities.edx & (1 << 20) == 0 || cr4 & (1 << 12) != 0 {
         return Err("Kiwi requires four-level paging with NX");
     }
+    #[cfg(feature = "linux-pilot")]
+    let mut compatibility_pages = [false; linux::BINARY_PAGES];
     for range in map.conventional_ranges() {
         let (start, end) = range?;
         let start = start.max(0x10_0000);
         for index in start / PAGE..end.min(IDENTITY_END) / PAGE {
+            #[cfg(feature = "linux-pilot")]
+            if linux::ELF_WINDOW.contains(&(index * PAGE)) {
+                compatibility_pages[index - linux::ELF_WINDOW.start / PAGE] = true;
+                continue;
+            }
             unsafe { set_free(index, true) };
         }
     }
+    #[cfg(feature = "linux-pilot")]
+    linux::record_boot_reservation(compatibility_pages.into_iter().all(|reserved| reserved));
     let base = allocate(6).ok_or("no contiguous frames for kernel page tables")?;
     let directory = base + PAGE;
     unsafe {
@@ -55,14 +67,21 @@ pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
         }
         KERNEL_ROOT = base;
         KERNEL_DIRECTORY = directory;
-        // Enable EFER.NXE so that the user stack mappings can be non-executable.
+        // The Linux pilot routes SYSCALL through #UD. It does not install a
+        // hardware SYSCALL entry point. NX keeps user data non-executable.
+        let efer_mask = if cfg!(feature = "linux-pilot") {
+            !1u32
+        } else {
+            u32::MAX
+        };
         asm!(
-            "rdmsr", "or eax, 0x800", "wrmsr",
-            in("ecx") 0xc000_0080_u32, out("eax") _, out("edx") _,
-            options(nostack),
+            "rdmsr", "and eax, {mask:e}", "or eax, 0x800", "wrmsr",
+            mask = in(reg) efer_mask, in("ecx") 0xc000_0080_u32,
+            out("eax") _, out("edx") _, options(nostack),
         );
-        // Remove any global entries left by the firmware before taking CR3.
-        asm!("mov cr4, {}", in(reg) cr4 & !(1 << 7), options(nostack, preserves_flags));
+        // Remove global mappings. The pilot also keeps FS base changes in the kernel.
+        let cr4_disabled = (1 << 7) | (u64::from(cfg!(feature = "linux-pilot")) << 16);
+        asm!("mov cr4, {}", in(reg) cr4 & !cr4_disabled, options(nostack, preserves_flags));
         activate(base);
         let cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nostack, preserves_flags));

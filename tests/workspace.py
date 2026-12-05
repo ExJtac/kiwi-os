@@ -19,14 +19,14 @@ from desktop import OVMF, monitor_command, wait_for
 
 
 @contextmanager
-def open_workspace(work, disk, firmware_code, firmware_vars, screenshots):
+def open_workspace(work, disk, firmware_code, firmware_vars, screenshots, *, cpu="qemu64"):
     with tempfile.TemporaryDirectory(prefix="vm-", dir=work) as boot_directory:
         boot = Path(boot_directory)
         variables = boot / "vars.fd"
         shutil.copyfile(firmware_vars, variables)
         serial_path = boot / "serial.log"
         monitor = boot / "qmp.sock"
-        command = qemu_command(firmware_code, variables, 512, disk, f"file:{serial_path}", writable=True)
+        command = qemu_command(firmware_code, variables, 512, disk, f"file:{serial_path}", writable=True, cpu=cpu)
         command.extend(["-vga", "std", "-qmp", f"unix:{monitor},server=on,wait=off"])
 
         def output():

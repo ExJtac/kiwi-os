@@ -7,6 +7,8 @@ mod firmware;
 mod headless;
 mod input;
 mod keyboard;
+#[cfg(feature = "linux-pilot")]
+mod linux;
 #[cfg(feature = "section1-probe")]
 mod net;
 mod nvme;
