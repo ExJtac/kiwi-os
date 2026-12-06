@@ -227,6 +227,32 @@ impl Canvas {
         )
     }
 
+    #[cfg(feature = "linux-xedit")]
+    pub fn image(&mut self, rect: Rect, width: usize, height: usize, pixels: &[u32]) {
+        if rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        let target = self.bounds(rect);
+        let x0 = self.left + rect.x * self.visible_width / WIDTH;
+        let y0 = self.top + rect.y * self.visible_height / HEIGHT;
+        let w = self.left + rect.right() * self.visible_width / WIDTH - x0;
+        let h = self.top + rect.bottom() * self.visible_height / HEIGHT - y0;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        for y in target.y..target.bottom() {
+            let row = (y - y0) as usize * height / h as usize * width;
+            for x in target.x..target.right() {
+                let color = pixels[row + (x - x0) as usize * width / w as usize];
+                unsafe {
+                    self.back
+                        .add(y as usize * self.front.width + x as usize)
+                        .write(color)
+                };
+            }
+        }
+    }
+
     pub fn rect(&mut self, rect: Rect, color: u32) {
         self.fill(rect, color, 255);
     }
@@ -388,4 +414,22 @@ struct Glyph {
     h: i32,
     advance: i32,
     mask: &'static [u8],
+}
+
+#[cfg(feature = "linux-xedit")]
+pub fn mono_glyph(byte: u8, mut pixel: impl FnMut(i32, i32, u8)) {
+    if byte == b' ' {
+        return;
+    }
+    let glyph = Font::new(14, false).glyph(char::from(byte));
+    let left = (glyph.x - 1).max(0);
+    for y in 0..glyph.h {
+        for x in 0..glyph.w.min(7 - left) {
+            let row = y + glyph.y + 11;
+            let alpha = glyph.mask[(y * glyph.w + x) as usize];
+            if alpha != 0 && (0..13).contains(&row) {
+                pixel(left + x, row, alpha);
+            }
+        }
+    }
 }

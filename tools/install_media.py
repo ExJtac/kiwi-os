@@ -51,7 +51,13 @@ def build_media(payload, workspace, output, arch, feature, usb=None):
     fallback.mkdir(parents=True)
     copyfile(exe, fallback / BOOT_FILE[arch])
     image = staging / "BOOT.IMG"
-    sectors = 16_384
+    # Reserve room for the FAT metadata and keep the El Torito sector count
+    # within the 16-bit catalog field. Small images retain the original size.
+    mib_sectors = (1 << 20) // SECTOR_BYTES
+    payload_sectors = (exe.stat().st_size + SECTOR_BYTES - 1) // SECTOR_BYTES
+    sectors = max(16_384, (2 + payload_sectors // mib_sectors) * mib_sectors)
+    if sectors > 65_535:
+        raise ValueError("Installer exceeds the capacity of the UEFI optical boot image")
     with image.open("xb") as stream:
         stream.truncate(sectors * SECTOR_BYTES)
     for command in [

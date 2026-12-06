@@ -19,6 +19,8 @@ enum Command {
     Run,
     #[cfg(feature = "linux-pilot")]
     BusyBox,
+    #[cfg(feature = "linux-xedit")]
+    Xedit,
     Revoke,
     Inspect,
 }
@@ -27,6 +29,8 @@ const ACTIONS: &[(Command, &str)] = &[
     (Command::Run, "Run app"),
     #[cfg(feature = "linux-pilot")]
     (Command::BusyBox, "BusyBox wc"),
+    #[cfg(feature = "linux-xedit")]
+    (Command::Xedit, "Xedit"),
     (Command::Revoke, "Revoke saved"),
     (Command::Inspect, "Check integrity"),
 ];
@@ -49,6 +53,8 @@ enum State {
     Idle,
     Running,
     Ask,
+    #[cfg(feature = "linux-xedit")]
+    AskSave,
     Result(u64),
     Blocked,
     Failed,
@@ -91,7 +97,7 @@ impl Privacy {
     }
 
     pub fn refresh(&mut self, files: &[Option<FileInfo>; MAX_FILES]) {
-        if self.state == State::Ask || self.state == State::Running {
+        if self.asking() || self.state == State::Running {
             return;
         }
         self.files = [None; MAX_FILES];
@@ -107,7 +113,44 @@ impl Privacy {
     }
 
     pub fn asking(&self) -> bool {
-        self.state == State::Ask
+        self.state == State::Ask || self.asking_save()
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn graphical_active(&self) -> bool {
+        self.state == State::Running
+            && self
+                .run
+                .as_ref()
+                .and_then(|run| run.code.graphical())
+                .is_some_and(|session| session.visible())
+    }
+
+    pub fn navigation_shortcuts(&self) -> bool {
+        #[cfg(feature = "linux-xedit")]
+        if self.graphical_active() {
+            return false;
+        }
+        !self.asking()
+    }
+
+    fn asking_save(&self) -> bool {
+        #[cfg(feature = "linux-xedit")]
+        {
+            self.state == State::AskSave
+        }
+        #[cfg(not(feature = "linux-xedit"))]
+        {
+            false
+        }
+    }
+
+    fn options(&self) -> usize {
+        if self.asking_save() {
+            2
+        } else {
+            3
+        }
     }
 
     pub fn key(&mut self, key: Key, store: Option<&mut Store<'_>>) {
@@ -115,21 +158,22 @@ impl Privacy {
             if key.control || key.alt || key.super_key {
                 return;
             }
+            let options = self.options();
             let action = match key.code {
                 Code::Character(b'1') => Some(0),
                 Code::Character(b'2') => Some(1),
-                Code::Character(b'3') => Some(2),
+                Code::Character(b'3') if options == 3 => Some(2),
                 Code::Enter | Code::Space => Some(self.focus),
                 Code::Escape => {
-                    self.answer(2, store, false);
+                    self.answer(options - 1, store, false);
                     return;
                 }
                 Code::Right | Code::Tab => {
-                    self.focus = (self.focus + if key.shift { 2 } else { 1 }) % 3;
+                    self.focus = (self.focus + if key.shift { options - 1 } else { 1 }) % options;
                     None
                 }
                 Code::Left => {
-                    self.focus = (self.focus + 2) % 3;
+                    self.focus = (self.focus + options - 1) % options;
                     None
                 }
                 _ => None,
@@ -137,6 +181,27 @@ impl Privacy {
             if let Some(action) = action {
                 self.answer(action, store, true);
             }
+            return;
+        }
+        #[cfg(feature = "linux-xedit-probe")]
+        if key.control
+            && key.alt
+            && key.code == Code::Function(12)
+            && self
+                .run
+                .as_mut()
+                .is_some_and(|run| run.code.fault_graphical_fixture())
+        {
+            return;
+        }
+        #[cfg(feature = "linux-xedit")]
+        if self.state == State::Running
+            && self
+                .run
+                .as_mut()
+                .and_then(|run| run.code.graphical_mut())
+                .is_some_and(|session| session.key(key))
+        {
             return;
         }
         match key.code {
@@ -147,6 +212,8 @@ impl Privacy {
             Code::Enter | Code::Character(b'r' | b'R') => self.start(store),
             #[cfg(feature = "linux-pilot")]
             Code::Character(b'l' | b'L') => self.start_linux(),
+            #[cfg(feature = "linux-xedit")]
+            Code::Character(b'x' | b'X') => self.start_xedit(),
             #[cfg(feature = "linux-pilot-probe")]
             Code::Character(b'k' | b'K') => self.start_linux_fault(),
             Code::Character(b'v' | b'V') => self.revoke(store),
@@ -157,19 +224,32 @@ impl Privacy {
 
     pub fn click(&mut self, body: Rect, point: Point, store: Option<&mut Store<'_>>) {
         if self.asking() {
-            for index in 0..3 {
-                if option_rect(body, index, 3).contains(point) {
+            let options = self.options();
+            for index in 0..options {
+                if option_rect(body, index, options as i32).contains(point) {
                     self.answer(index, store, true);
                     return;
                 }
             }
         } else {
+            #[cfg(feature = "linux-xedit")]
+            if self.state == State::Running
+                && self
+                    .run
+                    .as_mut()
+                    .and_then(|run| run.code.graphical_mut())
+                    .is_some_and(|session| session.click(point, xedit_surface(body)))
+            {
+                return;
+            }
             for (index, &(command, _)) in ACTIONS.iter().enumerate() {
                 if option_rect(body, index, ACTIONS.len() as i32).contains(point) {
                     match command {
                         Command::Run => self.start(store),
                         #[cfg(feature = "linux-pilot")]
                         Command::BusyBox => self.start_linux(),
+                        #[cfg(feature = "linux-xedit")]
+                        Command::Xedit => self.start_xedit(),
                         Command::Revoke => self.revoke(store),
                         Command::Inspect => self.scan(store),
                     }
@@ -290,6 +370,24 @@ impl Privacy {
         }
     }
 
+    #[cfg(feature = "linux-xedit")]
+    fn start_xedit(&mut self) {
+        if self.state == State::Running {
+            return;
+        }
+        let Some(file) = self.files[self.selected] else {
+            self.message = "Save a document and select it to open Xedit.";
+            return;
+        };
+        self.stop();
+        match Application::xedit() {
+            Ok((code, identity)) => {
+                self.launch("Xedit", code, identity, package::READ_FILE, Some(file))
+            }
+            Err(reason) => self.fail(reason),
+        }
+    }
+
     #[cfg(feature = "linux-pilot-probe")]
     fn start_linux_fault(&mut self) {
         if self.state == State::Running {
@@ -376,6 +474,17 @@ impl Privacy {
                     }
                 }
             }
+            #[cfg(feature = "linux-xedit")]
+            AppEvent::Save => {
+                if run.file.is_none() || run.code.save_data().is_none() {
+                    self.fail("The app did not have a valid change to save.");
+                } else {
+                    self.state = State::AskSave;
+                    self.focus = 1;
+                    self.message = "";
+                    serial::line("Kiwi OS: Xedit is paused for save permission");
+                }
+            }
             AppEvent::Report(value) => {
                 self.run = None;
                 self.state = State::Result(value);
@@ -399,12 +508,27 @@ impl Privacy {
                 self.fail("Kiwi stopped the app when it tried a protected operation.")
             }
             AppEvent::TimedOut => self.fail("Kiwi stopped the app when its time limit expired."),
-            AppEvent::Ready => return scanned,
+            AppEvent::Ready => {
+                #[cfg(feature = "linux-xedit")]
+                if run
+                    .code
+                    .graphical_mut()
+                    .is_some_and(|session| session.dirty())
+                {
+                    return true;
+                }
+                return scanned;
+            }
         }
         true
     }
 
     fn answer(&mut self, choice: usize, mut store: Option<&mut Store<'_>>, persist: bool) {
+        #[cfg(feature = "linux-xedit")]
+        if self.asking_save() {
+            self.answer_save(choice == 0, store);
+            return;
+        }
         let Some(run) = self.run.as_mut() else {
             return;
         };
@@ -456,6 +580,38 @@ impl Privacy {
         });
     }
 
+    #[cfg(feature = "linux-xedit")]
+    fn answer_save(&mut self, allow: bool, store: Option<&mut Store<'_>>) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        let result = if allow {
+            match (run.file, run.code.save_data(), store) {
+                (Some(file), Some((before, after)), Some(store)) => {
+                    let mut observed = [0; MAX_FILE_BYTES];
+                    match store.read(file.text(), &mut observed) {
+                        Ok(Some(length)) if &observed[..length] == before => {
+                            store.write(file.text(), after)
+                        }
+                        Ok(_) => Err("The file changed in Kiwi. Reopen it before saving."),
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => Err("Kiwi could not open the selected file for saving."),
+            }
+        } else {
+            Err("Save blocked. Your file was left unchanged.")
+        };
+        run.code.finish_save(result.is_ok());
+        self.state = State::Running;
+        self.message = result.err().unwrap_or("Changes saved to your Kiwi file.");
+        match (allow, result) {
+            (_, Ok(())) => serial::line("Kiwi OS: Xedit changes committed"),
+            (false, _) => serial::line("Kiwi OS: Xedit save blocked"),
+            (true, _) => serial::line("Kiwi OS: Xedit save failed"),
+        }
+    }
+
     fn fail(&mut self, reason: &'static str) {
         self.state = State::Failed;
         self.run = None;
@@ -483,24 +639,36 @@ impl Privacy {
         {
             text(canvas, 12, "This app wants you to", true);
             text(canvas, 50, self.app.as_str(), false);
-            text(canvas, 76, "1. Read the contents of this file", false);
+            let saving = self.asking_save();
+            let action = if saving {
+                "1. Save changes to this file"
+            } else {
+                "1. Read the contents of this file"
+            };
+            text(canvas, 76, action, false);
             text(canvas, 102, file.text(), true);
             if body.h >= 242 {
                 text(
                     canvas,
                     132,
-                    "This gives the app a read-only copy of this file.",
+                    if saving {
+                        "This replaces the current contents with the app's changes."
+                    } else {
+                        "This gives the app a read-only copy of this file."
+                    },
                     false,
                 );
             }
             text(canvas, body.h - 71, self.message, false);
-            for (index, name) in ["1  Allow once", "2  Always allow", "3  Block"]
-                .into_iter()
-                .enumerate()
-            {
+            let choices: &[&str] = if saving {
+                &["1  Save once", "2  Block"]
+            } else {
+                &["1  Allow once", "2  Always allow", "3  Block"]
+            };
+            for (index, &name) in choices.iter().enumerate() {
                 button(
                     canvas,
-                    option_rect(body, index, 3),
+                    option_rect(body, index, choices.len() as i32),
                     name,
                     style,
                     active && self.focus == index,
@@ -509,6 +677,25 @@ impl Privacy {
             return;
         }
 
+        #[cfg(feature = "linux-xedit")]
+        if self.state == State::Running {
+            if let Some(session) = self
+                .run
+                .as_ref()
+                .and_then(|run| run.code.graphical())
+                .filter(|session| session.visible())
+            {
+                let title = self
+                    .run
+                    .as_ref()
+                    .and_then(|run| run.file.as_ref())
+                    .map_or("Xedit", FileName::text);
+                text(canvas, 6, title, true);
+                session.draw(canvas, xedit_surface(body));
+                text(canvas, body.h - 32, self.message, false);
+                return;
+            }
+        }
         text(canvas, 8, "App permissions", true);
         text(
             canvas,
@@ -579,4 +766,9 @@ fn option_rect(body: Rect, column: usize, columns: i32) -> Rect {
 
 fn file_rect(body: Rect, row: usize) -> Rect {
     Rect::new(body.x + 16, body.y + 67 + row as i32 * 24, body.w - 32, 23)
+}
+
+#[cfg(feature = "linux-xedit")]
+fn xedit_surface(body: Rect) -> Rect {
+    Rect::new(body.x + 12, body.y + 35, body.w - 24, body.h - 74)
 }

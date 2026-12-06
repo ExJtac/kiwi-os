@@ -16,7 +16,7 @@ Open **Privacy** from the launcher or press **3** from the workspace. Select a l
 
 Saved choices trust the Kiwi volume. Apps cannot write them through the sandbox. Offline protection against someone with raw disk access is pending.
 
-The app runner grants file reads only through the broker. It blocks camera, microphone, speaker audio, screen capture, location, clipboard, file writes and network access. The preview has no brokered providers for those operations. An installed app with no declared file capability cannot use a file grant. Kiwi checks the offline app signature on startup, before execution, when you choose **Check integrity**, and every 24 hours of uptime. This scan covers the staged app package.
+The native app runner grants file reads through the broker. It blocks camera, microphone, speaker audio, screen capture, location, clipboard, direct file writes and network access. An installed app with no declared file capability cannot use a file grant. Kiwi checks the offline app signature on startup, before execution, when you choose **Check integrity**, and every 24 hours of uptime. This scan covers the staged app package.
 
 **Local performance tuning** is off by default. Enable it in Settings to adapt window launch animations to locally measured render times. It keeps the measurements in memory, sends no telemetry, and preserves the reduced-motion preference. Local AI models and optional IP masking are future milestones.
 
@@ -30,6 +30,7 @@ Use the separate recovery image to check signed system releases from a firmware-
 | --- | --- |
 | Signed x86-64 Kiwi ABI 1 package | Runs offline in a separate process with brokered file access |
 | Debian amd64 static BusyBox ELF | The optional Linux pilot runs `wc -w` on a user-approved local file |
+| Debian amd64 Xedit ELF and its shared libraries | The optional graphical pilot runs Xedit with an isolated display and separate file read and save prompts |
 | Other Linux apps, Windows PE, macOS Mach-O | Compatibility and app validation are pending |
 
 The CAS-TX catalog remains available as an offline project and download index. Its Windows, Linux, and macOS download links are for those host systems.
@@ -72,6 +73,33 @@ python3 -B tools/package.py "$kiwi_build_dir/test-build/x86_64-unknown-uefi/rele
 python3 -B tests/linux_pilot.py \
   --package "$kiwi_build_dir/test-pilot/Kiwi-OS-0.2.0-x86_64-UEFI.zip"
 ```
+
+### Graphical Linux pilot
+
+The optional x86-64 Xedit build uses the unmodified Debian trixie amd64 **x11-apps 7.7+11+b1** executable, its X11 resources, and an explicit set of amd64 runtime libraries. Kiwi applies relocations through Debian's dynamic linker in a private process. A private X11 socket feeds Kiwi's framebuffer compositor without accessing the host display, host files, or network. This display implementation covers the core drawing and input needed by this pilot. [Debian Xedit package and source](https://packages.debian.org/trixie/x11-apps)
+
+Save a file with **Editor**, select it in **Privacy**, and click **Xedit** or press **X**. After the read prompt, Xedit shows a copy of the approved file. Click in the editor to place the caret. Click Xedit's **Save** button or press **Ctrl+X**, then **Ctrl+S**. Kiwi pauses Xedit and asks whether to replace the contents of the selected file. **Save once** commits that edit. **Block** or **Enter** leaves the original file untouched. Close the Kiwi window with **Alt+F4** to end the session.
+
+Use the same x86-64 QEMU profile as the BusyBox pilot. Stage a matching Debian trixie amd64 shared-library tree on the build machine. On a Debian amd64 build host with Xedit's runtime dependencies installed, the system root can supply those library paths. The script lists the exact required files and checks the Xedit executable digest. Preview media built with the optional bundle embeds those Debian binaries and resources. Refer to the Debian packages for license and corresponding source information before redistributing that media.
+
+```sh
+(
+  cd "$kiwi_build_dir"
+  apt-get download 'x11-apps:amd64=7.7+11+b1'
+  dpkg-deb -x ./x11-apps_*_amd64.deb x11
+)
+python3 -B tools/xedit_bundle.py "$kiwi_build_dir/x11" --system-root / \
+  --output "$kiwi_build_dir/xedit.bundle"
+KIWI_LINUX_BUSYBOX="$busybox_elf" KIWI_XEDIT_BUNDLE="$kiwi_build_dir/xedit.bundle" \
+  CARGO_TARGET_DIR="$kiwi_build_dir/xedit-build" cargo build \
+  --manifest-path kernel/Cargo.toml --locked --release \
+  --target x86_64-unknown-uefi --features linux-xedit-probe --bin kiwi
+python3 -B tools/package.py "$kiwi_build_dir/xedit-build/x86_64-unknown-uefi/release/kiwi.efi" \
+  --output "$kiwi_build_dir/xedit-vm"
+python3 -B tests/linux_xedit.py "$kiwi_build_dir/xedit-vm/Kiwi-OS-0.2.0-x86_64-UEFI.zip"
+```
+
+Use the **linux-xedit** feature for the preview without the fault-injection test shortcut or probe diagnostics. The Kiwi volume allows at most 456 bytes per file. Xedit has access to its bundled resources and the approved document. Loading other paths, launching helper programs, connecting another X client, and using the system clipboard remain outside this pilot.
 
 ### Native app ABI 1
 

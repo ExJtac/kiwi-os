@@ -1,10 +1,15 @@
-//! Private page tables for a single static Linux x86-64 process.
+//! Private page tables for the reviewed Linux x86-64 processes.
 use super::{
     allocate, entry, release, table, KERNEL_DIRECTORY, NO_EXECUTE, PAGE, PRESENT, USER, USER_ENTRY,
     WRITE,
 };
 use crate::linux::elf::Elf;
 use core::{arch::asm, ops::Range, ptr::copy_nonoverlapping};
+
+#[cfg(feature = "linux-xedit")]
+mod dynamic;
+#[cfg(feature = "linux-xedit")]
+pub use dynamic::{EXEC_BASE, LINKER_BASE};
 
 const HUGE_BYTES: usize = 512 * PAGE;
 pub const ELF_WINDOW: Range<usize> = 0x40_0000..0x60_0000;
@@ -33,11 +38,27 @@ enum Access {
 
 pub struct LinuxSpace {
     root: usize,
+    #[cfg(feature = "linux-xedit")]
+    arena: Option<dynamic::Arena>,
 }
 
 impl LinuxSpace {
     pub fn load(elf: &Elf) -> Result<Self, &'static str> {
-        if !unsafe { WINDOW_RESERVED } {
+        Self::allocate(Some(elf))
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn linked(application: &Elf, linker: &Elf) -> Result<Self, &'static str> {
+        let mut space = Self::allocate(None)?;
+        space.arena = Some(
+            dynamic::Arena::new(space.root + 5 * PAGE, application, linker)
+                .ok_or("Not enough memory for the Xedit library mappings.")?,
+        );
+        Ok(space)
+    }
+
+    fn allocate(elf: Option<&Elf>) -> Result<Self, &'static str> {
+        if elf.is_some() && !unsafe { WINDOW_RESERVED } {
             return Err("Firmware did not provide the low-memory window the Linux pilot needs.");
         }
         let root =
@@ -56,13 +77,16 @@ impl LinuxSpace {
         // identity map. The allocator never uses those frames. All sibling
         // mappings keep their existing supervisor-only bits.
         unsafe {
-            table(root)[0] = entry(directory, parents);
             let kernel_directory = KERNEL_DIRECTORY;
-            table(directory).copy_from_slice(table(kernel_directory));
-            let kernel_middle = (table(directory)[0] & ADDRESS_BITS) as usize;
-            table(low_middle).copy_from_slice(table(kernel_middle));
-            table(directory)[0] = entry(low_middle, parents);
-            table(low_middle)[ELF_WINDOW.start / HUGE_BYTES] = entry(low_leaves, parents);
+            table(root)[0] = entry(kernel_directory, PRESENT | WRITE);
+            if elf.is_some() {
+                table(root)[0] = entry(directory, parents);
+                table(directory).copy_from_slice(table(kernel_directory));
+                let kernel_middle = (table(directory)[0] & ADDRESS_BITS) as usize;
+                table(low_middle).copy_from_slice(table(kernel_middle));
+                table(directory)[0] = entry(low_middle, parents);
+                table(low_middle)[ELF_WINDOW.start / HUGE_BYTES] = entry(low_leaves, parents);
+            }
 
             table(root)[1] = entry(high_directory, parents);
             table(high_directory)[0] = entry(high_middle, parents);
@@ -75,7 +99,7 @@ impl LinuxSpace {
                 table(high_leaves)[slot] = entry(stack + index * PAGE, parents | NO_EXECUTE);
             }
 
-            for segment in elf.segments() {
+            for segment in elf.into_iter().flat_map(Elf::segments) {
                 let flags = PRESENT
                     | USER
                     | if segment.writable { WRITE } else { 0 }
@@ -91,7 +115,39 @@ impl LinuxSpace {
                 );
             }
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            #[cfg(feature = "linux-xedit")]
+            arena: None,
+        })
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn map_file(
+        &mut self,
+        address: usize,
+        bytes: usize,
+        prot: usize,
+        flags: usize,
+        file: Option<&[u8]>,
+    ) -> Option<usize> {
+        self.arena
+            .as_mut()?
+            .mapping(address, bytes, prot, flags, file)
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn unmap_dynamic(&mut self, address: usize, bytes: usize) -> bool {
+        self.arena
+            .as_mut()
+            .is_some_and(|arena| arena.unmap(address, bytes))
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn protect_dynamic(&mut self, address: usize, bytes: usize, prot: usize) -> bool {
+        self.arena
+            .as_mut()
+            .is_some_and(|arena| arena.protect(address, bytes, prot))
     }
 
     pub fn root(&self) -> usize {
@@ -105,6 +161,11 @@ impl LinuxSpace {
     pub fn is_syscall(&self, rip: usize) -> bool {
         let mut bytes = [0; 2];
         self.copy_out(rip, &mut bytes, Access::Execute) && bytes == [0x0f, 0x05]
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn readable(&self, address: usize, size: usize) -> bool {
+        self.range(address, size, Access::Read).is_some()
     }
 
     pub fn writable(&self, address: usize, size: usize) -> bool {
@@ -160,6 +221,22 @@ impl LinuxSpace {
             return Some(0);
         }
         let last = address.checked_add(size - 1)?;
+        #[cfg(feature = "linux-xedit")]
+        if let Some(arena) = &self.arena {
+            let required = PRESENT
+                | USER
+                | if matches!(access, Access::Write) {
+                    WRITE
+                } else {
+                    0
+                };
+            if address >= EXEC_BASE {
+                return arena.translate(address, last, required, matches!(access, Access::Execute));
+            }
+            if address < USER_ENTRY as usize {
+                return None;
+            }
+        }
         let (region, leaves) = if ELF_WINDOW.contains(&address) && ELF_WINDOW.contains(&last) {
             (ELF_WINDOW.start, self.root + 3 * PAGE)
         } else if (HEAP_START..HEAP_END).contains(&address) && last < HEAP_END
@@ -195,6 +272,8 @@ impl LinuxSpace {
 impl Drop for LinuxSpace {
     fn drop(&mut self) {
         // The process always restores the kernel root before returning to its owner.
+        #[cfg(feature = "linux-xedit")]
+        drop(self.arena.take());
         unsafe { release(self.root, PAGES) };
     }
 }

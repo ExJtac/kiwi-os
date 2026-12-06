@@ -190,6 +190,8 @@ const UNAVAILABLE: u64 = u64::MAX;
 pub enum AppEvent {
     Ready,
     Request(u64),
+    #[cfg(feature = "linux-xedit")]
+    Save,
     Report(u64),
     Finished(u64),
     Fault,
@@ -238,6 +240,72 @@ impl Application {
             Self::with_space(Space::Linux(process), frame, AppEvent::Request(1)),
             identity,
         ))
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn xedit() -> Result<(Self, crate::package::Identity), &'static str> {
+        let (process, frame, identity) = crate::linux::Process::xedit()?;
+        Ok((
+            Self::with_space(Space::Linux(process), frame, AppEvent::Request(1)),
+            identity,
+        ))
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn save_data(&self) -> Option<(&[u8], &[u8])> {
+        let original = &self.file[..self.granted?];
+        Some((original, self.graphical()?.pending_save()?))
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn finish_save(&mut self, allowed: bool) {
+        if self.state != AppEvent::Save {
+            return;
+        }
+        let Space::Linux(process) = &mut self.space else {
+            return;
+        };
+        let Some(graphical) = process.graphical_mut() else {
+            return;
+        };
+        if allowed {
+            if let Some(bytes) = graphical.pending_save() {
+                self.file.fill(0);
+                self.file[..bytes.len()].copy_from_slice(bytes);
+                self.granted = Some(bytes.len());
+            }
+        }
+        graphical.finish_save();
+        self.frame.rax = if allowed { 0 } else { (-13i64) as u64 };
+        self.state = AppEvent::Ready;
+    }
+
+    #[cfg(feature = "linux-xedit-probe")]
+    pub fn fault_graphical_fixture(&mut self) -> bool {
+        if !self.graphical().is_some_and(|session| session.visible())
+            || self.state != AppEvent::Ready
+        {
+            return false;
+        }
+        // The real Xedit address space has an unmapped guard at this address.
+        self.frame.rip = USER_ENTRY;
+        true
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn graphical(&self) -> Option<&crate::linux::Graphical> {
+        let Space::Linux(process) = &self.space else {
+            return None;
+        };
+        process.graphical()
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn graphical_mut(&mut self) -> Option<&mut crate::linux::Graphical> {
+        let Space::Linux(process) = &mut self.space else {
+            return None;
+        };
+        process.graphical_mut()
     }
 
     #[cfg(feature = "linux-pilot-probe")]
@@ -311,13 +379,32 @@ impl Application {
                 let Some(next) = process.dispatch(frame, input) else {
                     return true;
                 };
+                #[cfg(feature = "linux-xedit")]
+                if matches!(next, AppEvent::Ready) {
+                    self.slices = 0;
+                }
                 return self.finish_slice(frame, fp, next);
             }
         }
         let next = match frame.vector {
             interrupts::CLOCK => {
                 self.slices += 1;
-                if self.slices >= MAX_SLICES {
+                #[cfg(feature = "linux-xedit")]
+                let limit = if matches!(&self.space, Space::Linux(process) if process.graphical().is_some())
+                {
+                    200
+                } else {
+                    MAX_SLICES
+                };
+                #[cfg(not(feature = "linux-xedit"))]
+                let limit = MAX_SLICES;
+                if self.slices >= limit {
+                    #[cfg(feature = "linux-xedit-probe")]
+                    {
+                        crate::serial::write("Kiwi OS: app timeout address ");
+                        crate::serial::decimal(frame.rip);
+                        crate::serial::line("");
+                    }
                     AppEvent::TimedOut
                 } else {
                     AppEvent::Ready

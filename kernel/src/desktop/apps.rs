@@ -282,10 +282,10 @@ impl<'a> Apps<'a> {
                 }
                 _ => Action::None,
             },
-            App::Privacy if key.code == Code::Left && !self.privacy.asking() => {
+            App::Privacy if key.code == Code::Left && self.privacy.navigation_shortcuts() => {
                 Action::Open(App::Catalog)
             }
-            App::Privacy if key.code == Code::Right && !self.privacy.asking() => {
+            App::Privacy if key.code == Code::Right && self.privacy.navigation_shortcuts() => {
                 Action::Open(App::Home)
             }
             App::Sheets => {

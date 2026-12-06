@@ -451,6 +451,11 @@ impl Desktop<'_> {
         }
 
         let active = self.windows.active();
+        #[cfg(feature = "linux-xedit")]
+        if active == Some(App::Privacy) && self.apps.privacy.graphical_active() {
+            let _ = self.apps.key(App::Privacy, key);
+            return;
+        }
         if key.code == Code::Tab
             && matches!(active, None | Some(App::Home | App::Privacy | App::Catalog))
         {
@@ -735,10 +740,17 @@ impl Desktop<'_> {
                 Point::new(rect.x + 13, rect.y + 12),
                 if foreground { p.accent } else { p.quiet },
             );
+            let title = app.name();
+            #[cfg(feature = "linux-xedit")]
+            let title = if app == App::Privacy && self.apps.privacy.graphical_active() {
+                "Xedit"
+            } else {
+                title
+            };
             label(
                 canvas,
                 Rect::new(rect.x + 40, rect.y, rect.w - 155, 45),
-                app.name(),
+                title,
                 style.font(16, true),
                 p.text,
             );

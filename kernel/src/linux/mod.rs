@@ -1,5 +1,9 @@
 //! A single-program Linux x86-64 pilot with no ambient host descriptors.
 pub mod elf;
+#[cfg(feature = "linux-xedit")]
+mod graphical;
+#[cfg(feature = "linux-xedit")]
+pub(crate) use graphical::Session as Graphical;
 
 use crate::{
     package,
@@ -41,6 +45,8 @@ pub struct Process {
     stdout: [u8; 128],
     stdout_len: usize,
     stderr_used: usize,
+    #[cfg(feature = "linux-xedit")]
+    graphical: Option<Graphical>,
 }
 
 impl Process {
@@ -58,11 +64,45 @@ impl Process {
         Self::load(FAULT)
     }
 
+    #[cfg(feature = "linux-xedit")]
+    pub fn xedit() -> Result<(Self, Frame, package::Identity), &'static str> {
+        use crate::x86::memory::linux::{EXEC_BASE, LINKER_BASE};
+        let session = graphical::Session::new()?;
+        let application = Elf::pie(
+            session.asset(graphical::EXECUTABLE)?,
+            EXEC_BASE,
+            LINKER_BASE,
+            true,
+        )?;
+        let linker = Elf::pie(
+            session.asset(graphical::INTERPRETER)?,
+            LINKER_BASE,
+            LINKER_BASE + 512 * PAGE,
+            false,
+        )?;
+        let memory = LinuxSpace::linked(&application, &linker)?;
+        let stack = initial_stack(&application, &memory, LINKER_BASE,
+            b"/usr/bin/xedit\0-geometry\x00640x260+0+0\0-xrm\0*enableBackups: False\0/work/document.txt\0",
+            b"DISPLAY=:0\0LC_ALL=C\0HOME=/work\0LD_LIBRARY_PATH=/lib/x86_64-linux-gnu\0")?;
+        let frame = Frame::user(linker.entry as u64, stack as u64);
+        let identity = session.identity();
+        let mut process = Self::with_memory(memory);
+        process.graphical = Some(session);
+        Ok((process, frame, identity))
+    }
+
     fn load(bytes: &'static [u8]) -> Result<(Self, Frame), &'static str> {
         let elf = Elf::parse(bytes)?;
         let memory = LinuxSpace::load(&elf)?;
-        let stack = initial_stack(&elf, &memory)?;
-        let process = Self {
+        let stack = initial_stack(&elf, &memory, 0, b"/busybox\0wc\0-w\0", b"")?;
+        Ok((
+            Self::with_memory(memory),
+            Frame::user(elf.entry as u64, stack as u64),
+        ))
+    }
+
+    fn with_memory(memory: LinuxSpace) -> Self {
+        Self {
             memory,
             heap_end: HEAP_START,
             fs: 0,
@@ -70,8 +110,19 @@ impl Process {
             stdout: [0; 128],
             stdout_len: 0,
             stderr_used: 0,
-        };
-        Ok((process, Frame::user(elf.entry as u64, stack as u64)))
+            #[cfg(feature = "linux-xedit")]
+            graphical: None,
+        }
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn graphical(&self) -> Option<&Graphical> {
+        self.graphical.as_ref()
+    }
+
+    #[cfg(feature = "linux-xedit")]
+    pub fn graphical_mut(&mut self) -> Option<&mut Graphical> {
+        self.graphical.as_mut()
     }
 
     pub fn root(&self) -> usize {
@@ -86,11 +137,17 @@ impl Process {
     /// Other user exceptions stay on the ordinary process-fault path.
     pub fn dispatch(&mut self, frame: &mut Frame, input: Option<&[u8]>) -> Option<AppEvent> {
         if frame.vector != 6 || !self.memory.is_syscall(frame.rip as usize) {
-            #[cfg(feature = "linux-pilot-probe")]
+            #[cfg(any(feature = "linux-pilot-probe", feature = "linux-xedit-probe"))]
             {
                 crate::serial::write("Kiwi OS: Linux process fault vector ");
                 crate::serial::decimal(frame.vector);
                 crate::serial::line("");
+                #[cfg(feature = "linux-xedit-probe")]
+                {
+                    crate::serial::write("Kiwi OS: Linux fault IP ");
+                    crate::serial::decimal(frame.rip);
+                    crate::serial::line("");
+                }
             }
             return Some(AppEvent::Fault);
         }
@@ -99,6 +156,20 @@ impl Process {
         frame.r11 = frame.flags;
         if matches!(frame.rax, 60 | 231) {
             return Some(self.exit(frame.rdi));
+        }
+        #[cfg(feature = "linux-xedit")]
+        if let Some(graphical) = &mut self.graphical {
+            if let Some(result) = graphical.syscall(&mut self.memory, frame, input) {
+                if result == graphical::WAIT {
+                    frame.rip -= 2;
+                    return Some(AppEvent::Ready);
+                }
+                frame.rax = result as u64;
+                if graphical.pending_save().is_some() {
+                    return Some(AppEvent::Save);
+                }
+                return None;
+            }
         }
         let result = self.syscall(frame, input);
         #[cfg(feature = "linux-pilot-probe")]
@@ -114,6 +185,16 @@ impl Process {
     }
 
     fn exit(&self, status: u64) -> AppEvent {
+        #[cfg(feature = "linux-xedit")]
+        if self.graphical.is_some() {
+            #[cfg(feature = "linux-xedit-probe")]
+            {
+                crate::serial::write("Kiwi OS: Xedit exit ");
+                crate::serial::decimal(status);
+                crate::serial::line("");
+            }
+            return AppEvent::Finished(status);
+        }
         if status != 0 {
             return AppEvent::Finished(status);
         }
@@ -288,24 +369,44 @@ fn copy_out(memory: &LinuxSpace, address: usize, bytes: &[u8]) -> i64 {
     }
 }
 
-/// A fixed argv and empty environment give BusyBox only the wc applet.
-fn initial_stack(elf: &Elf, memory: &LinuxSpace) -> Result<usize, &'static str> {
+fn initial_stack(
+    elf: &Elf,
+    memory: &LinuxSpace,
+    base: usize,
+    argv: &[u8],
+    environment: &[u8],
+) -> Result<usize, &'static str> {
     let random_at = STACK_TOP - 16;
-    let args_at = random_at - 32;
+    let platform_at = random_at - 8;
+    let env_at = platform_at - environment.len();
+    let args_at = env_at - argv.len();
     let mut random = [0; 16];
     if !entropy(&mut random) {
         return Err("The Linux pilot requires hardware randomness for its Linux startup stack.");
     }
-    if !memory.write(random_at, &random) || !memory.write(args_at, b"/busybox\0wc\0-w\0x86_64\0") {
-        return Err("Could not construct the Linux startup stack.");
+    for (address, data) in [
+        (random_at, random.as_slice()),
+        (platform_at, b"x86_64\0"),
+        (env_at, environment),
+        (args_at, argv),
+    ] {
+        if !memory.write(address, data) {
+            return Err("Could not construct the Linux startup stack.");
+        }
     }
-    let words = [
-        3,
-        args_at,
-        args_at + 9,
-        args_at + 12,
-        0, // argv
-        0, // environment
+    let mut words = [0usize; 48];
+    words[0] = argv.iter().filter(|&&byte| byte == 0).count();
+    let mut used = 1;
+    for (start, strings) in [(args_at, argv), (env_at, environment)] {
+        let mut address = start;
+        for string in strings.split_inclusive(|byte| *byte == 0) {
+            words[used] = address;
+            used += 1;
+            address += string.len();
+        }
+        used += 1;
+    }
+    let auxiliary = [
         3,
         elf.program_headers,
         4,
@@ -314,6 +415,8 @@ fn initial_stack(elf: &Elf, memory: &LinuxSpace) -> Result<usize, &'static str> 
         elf.program_count,
         6,
         PAGE,
+        7,
+        base,
         9,
         elf.entry,
         11,
@@ -325,7 +428,7 @@ fn initial_stack(elf: &Elf, memory: &LinuxSpace) -> Result<usize, &'static str> 
         14,
         UID as usize,
         15,
-        args_at + 15,
+        platform_at,
         17,
         100,
         23,
@@ -337,10 +440,11 @@ fn initial_stack(elf: &Elf, memory: &LinuxSpace) -> Result<usize, &'static str> 
         0,
         0,
     ];
-    let stack = (args_at - core::mem::size_of_val(&words)) & !15;
-    let bytes = unsafe {
-        core::slice::from_raw_parts(words.as_ptr().cast(), core::mem::size_of_val(&words))
-    };
+    words[used..used + auxiliary.len()].copy_from_slice(&auxiliary);
+    let words = &words[..used + auxiliary.len()];
+    let length = core::mem::size_of_val(words);
+    let stack = (args_at - length) & !15;
+    let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), length) };
     if !memory.write(stack, bytes) {
         return Err("Could not install the Linux startup arguments.");
     }
