@@ -316,3 +316,15 @@ python3 -B tests/install.py --arm-iso "$kiwi_build_dir/Kiwi-OS-aarch64-installer
 ```
 
 Run `python3 -B tools/sync_catalog.py` before building when you want to refresh the snapshot from the live CAS-TX catalog. The EFI image and bundled catalog both use the checked-in snapshot in `catalog/projects.tsv`.
+
+## License
+
+Copyright (C) 2026 The Kiwi OS contributors.
+
+Kiwi OS is free software under the GNU General Public License, version 3 or, at your option, any later version. See [LICENSE](../LICENSE). You may use, study, share, and change it at no cost. Anyone who distributes Kiwi OS or a modified version must offer it under the same license and make the corresponding source available. Kiwi OS comes with no warranty.
+
+Some bundled files keep their own terms. The Inter typeface in `kernel/assets` is under the SIL Open Font License in `kernel/assets/OFL-Inter.txt`. The Rust crates listed in `kernel/Cargo.lock` keep their own licenses. Media built with the optional Linux pilots also carries Debian binaries under their own licenses.
+
+The license covers the code. It grants no rights to the Kiwi OS name or logo. A fork or modified build may state that it is based on Kiwi OS, but it needs a different name and logo unless the project maintainers give written permission.
+
+Contributions are accepted under the same license. Sign off each commit with `git commit -s` to certify the [Developer Certificate of Origin](https://developercertificate.org/).
