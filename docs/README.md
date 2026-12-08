@@ -35,6 +35,20 @@ Use the separate recovery image to check signed system releases from a firmware-
 
 The CAS-TX catalog remains available as an offline project and download index. Its Windows, Linux, and macOS download links are for those host systems.
 
+### App compatibility direction
+
+Kiwi keeps its own kernel. It is not a Linux distribution and the standard image contains no Linux, Windows, or macOS code. Debian is used only as a build host and as the source of the two optional pilot programs below.
+
+The planned route for apps from other systems is a Kiwi hypervisor. Each foreign app runs inside a small virtual machine with its own guest system, and Kiwi brokers files, display, clipboard, and network through the same consent prompts that native apps use. This keeps the kernel small and puts foreign code behind a hardware boundary instead of a growing system-call translation layer.
+
+| Guest | Plan |
+| --- | --- |
+| Linux apps | A minimal Linux guest per app. The BusyBox and Xedit pilots below test the consent model without a hypervisor and stay optional |
+| Windows apps | A Linux guest running Wine first. A full Windows guest needs a Windows license supplied by the user |
+| macOS apps | A macOS guest only on Apple hardware, as Apple's license requires. No support is planned on other machines |
+
+The hypervisor is future work. Nothing in this section ships in the current preview.
+
 ### Linux compatibility pilot
 
 The optional x86-64 pilot runs the unmodified Debian amd64 `busybox-static` package **1:1.37.0-6+b9**. Its executable has SHA-256 `7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd`. The repository provides the Kiwi loader and build instructions. Debian provides the executable and corresponding source. [Debian package and source](https://packages.debian.org/trixie/busybox-static)
@@ -224,6 +238,8 @@ The source build targets one x86-64 CPU in QEMU Q35 with OVMF UEFI. The verified
 - **Release scope.** Standard startup performs no disk writes or outbound traffic. The desktop writes to a mounted Kiwi data volume when you save a file or change settings. The lab build additionally exercises a formatted scratch volume and a configured network peer. The installer and serial setup perform their own explicit writes.
 
 ## Build and test
+
+Every pull request runs the builds and tests in this section through GitHub Actions in a Debian trixie container, except the optional shared-disk and encrypted-disk checks. See `.github/workflows/ci.yml`. The same workflow requires `cargo fmt --check` and `cargo clippy -- -D warnings` to pass.
 
 Use Rust 1.85.1 or later and add its x86-64 UEFI target. The boot test uses Python 3, QEMU's x86-64 system emulator, and matching OVMF code and variable images. The packager uses `sgdisk` from gdisk and `mformat`, `mmd`, and `mcopy` from mtools.
 
