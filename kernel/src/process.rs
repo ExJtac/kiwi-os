@@ -198,6 +198,8 @@ pub enum AppEvent {
     TimedOut,
 }
 
+// Kiwi has no heap, so the Linux process state lives inline in its slot.
+#[allow(clippy::large_enum_variant)]
 enum Space {
     Kiwi(AddressSpace),
     #[cfg(feature = "linux-pilot")]

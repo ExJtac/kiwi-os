@@ -295,7 +295,7 @@ impl Privacy {
         (self.selected.saturating_sub(rows - 1), rows)
     }
 
-    fn start(&mut self, mut store: Option<&mut Store<'_>>) {
+    fn start(&mut self, store: Option<&mut Store<'_>>) {
         if self.state == State::Running {
             return;
         }
@@ -304,9 +304,7 @@ impl Privacy {
         self.state = State::Idle;
         let file = self.files[self.selected];
         let mut bytes = [0; MAX_FILE_BYTES];
-        let signed = store
-            .as_deref_mut()
-            .map_or(Ok(None), |store| store.read(package::INBOX, &mut bytes));
+        let signed = store.map_or(Ok(None), |store| store.read(package::INBOX, &mut bytes));
         self.word_count = matches!(signed, Ok(None));
         let (name, identity, declared, process) = match signed {
             Ok(None) => {

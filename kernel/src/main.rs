@@ -29,6 +29,10 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::panic::PanicInfo;
 
+/// UEFI entry point.
+///
+/// # Safety
+///
 /// Firmware must pass the live image handle and system table for this boot.
 #[no_mangle]
 pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const c_void) -> usize {
@@ -118,7 +122,7 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
     if devices.network.is_some() {
         serial::line("Kiwi OS: VirtIO Ethernet ready");
         #[cfg(feature = "section1-probe")]
-        if let Err(message) = probe::network(devices.network.as_mut().unwrap()) {
+        if let Some(Err(message)) = devices.network.as_mut().map(probe::network) {
             fail(message);
         }
     }

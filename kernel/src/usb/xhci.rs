@@ -166,7 +166,7 @@ impl Ring {
             self.next = 0;
             self.cycle ^= 1;
         }
-        registers.pointer(registers.interrupter + 24, self.base + self.next * 16 | 8);
+        registers.pointer(registers.interrupter + 24, (self.base + self.next * 16) | 8);
         Some(entry)
     }
 }
@@ -559,9 +559,7 @@ impl Controller {
                 continue;
             }
             let residual = event.0[2] & 0xff_ffff;
-            let size = u32::from(endpoint.bytes)
-                .checked_sub(residual)
-                .unwrap_or_default();
+            let size = u32::from(endpoint.bytes).saturating_sub(residual);
             let report = match endpoint.kind {
                 Kind::Keyboard if size >= 8 => Some(Report::Keyboard(unsafe {
                     read_volatile(endpoint.buffer as *const [u8; 8])

@@ -31,6 +31,9 @@ static mut MMIO_USED: usize = 0;
 pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
     // The reference CPU provides four-level paging and NX. Reject other boot
     // modes before replacing the firmware's page tables.
+    // `__cpuid` is a safe function on newer toolchains. The block keeps the
+    // declared minimum Rust version building.
+    #[allow(unused_unsafe)]
     let capabilities = unsafe { __cpuid(0x8000_0001) };
     let cr4: u64;
     unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nostack, preserves_flags)) };
@@ -145,6 +148,7 @@ pub fn map_mmio(physical: u64, bytes: usize) -> Option<usize> {
     let pages = bytes.checked_add(offset)?.div_ceil(PAGE);
     let page_address = physical & !(PAGE as u64 - 1);
     let end = page_address.checked_add((pages * PAGE) as u64)?;
+    #[allow(unused_unsafe)] // See `initialize`.
     let physical_bits = unsafe { __cpuid(0x8000_0008) }.eax & 0xff;
     if bytes == 0
         || pages > 512
@@ -166,7 +170,7 @@ pub fn map_mmio(physical: u64, bytes: usize) -> Option<usize> {
         let page_table = allocate(1)?;
         for page in 0..pages {
             table(page_table)[page] =
-                page_address + (page * PAGE) as u64 | PRESENT | WRITE | UNCACHED | NO_EXECUTE;
+                (page_address + (page * PAGE) as u64) | PRESENT | WRITE | UNCACHED | NO_EXECUTE;
         }
         mappings[region] = entry(page_table, PRESENT | WRITE);
         MMIO_USED = region + 1;

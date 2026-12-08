@@ -307,10 +307,10 @@ impl Display {
         put32(root, 60, 0x00ff00);
         put32(root, 64, 0x0000ff);
         // The true-color visual includes four trailing pad bytes.
-        let mut tail = [0u8; 4];
+        let tail = [0u8; 4];
         put16(&mut reply, 6, 31);
         self.emit(&reply);
-        self.emit(&mut tail);
+        self.emit(&tail);
     }
 
     fn response(&self, detail: u8, extra: usize) -> [u8; 32] {

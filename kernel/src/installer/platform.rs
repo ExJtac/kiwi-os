@@ -263,7 +263,7 @@ fn protocol<T>(boot: &BootServices, handle: Handle, guid: &Guid) -> Option<*mut 
     (status == 0 && !result.is_null()).then_some(result.cast())
 }
 
-fn device_path<'a>(boot: &'a BootServices, handle: Handle) -> Option<&'a [u8]> {
+fn device_path(boot: &BootServices, handle: Handle) -> Option<&[u8]> {
     let path = protocol::<u8>(boot, handle, &DEVICE_PATH)?;
     let mut offset = 0;
     while offset <= 4092 {

@@ -126,7 +126,8 @@ impl Icon {
                 color,
             );
         };
-        let segments: &[((i32, i32), (i32, i32))] = match self {
+        type Segment = ((i32, i32), (i32, i32));
+        let segments: &[Segment] = match self {
             Self::Leaf => &[
                 ((3, 16), (5, 7)),
                 ((5, 7), (16, 3)),

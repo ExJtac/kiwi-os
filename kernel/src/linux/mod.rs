@@ -452,7 +452,11 @@ fn initial_stack(
 }
 
 fn entropy(out: &mut [u8]) -> bool {
-    if unsafe { __cpuid(1) }.ecx & (1 << 30) == 0 {
+    // `__cpuid` is a safe function on newer toolchains. The block keeps the
+    // declared minimum Rust version building.
+    #[allow(unused_unsafe)]
+    let features = unsafe { __cpuid(1) }.ecx;
+    if features & (1 << 30) == 0 {
         return false;
     }
     for chunk in out.chunks_mut(8) {

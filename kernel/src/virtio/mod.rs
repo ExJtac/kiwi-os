@@ -125,7 +125,7 @@ impl Queue {
     fn install(device: &Device, index: u16) -> Option<Self> {
         port::write16(device.base + 14, index);
         let size = port::read16(device.base + 12);
-        if !size.is_power_of_two() || size > MAX_QUEUE_SIZE || size < 4 {
+        if !size.is_power_of_two() || !(4..=MAX_QUEUE_SIZE).contains(&size) {
             return None;
         }
         let descriptor_bytes = size as usize * core::mem::size_of::<Descriptor>();
