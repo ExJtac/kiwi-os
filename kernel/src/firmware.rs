@@ -82,7 +82,9 @@ pub struct Time {
 #[repr(C)]
 pub struct BootServices {
     header: TableHeader,
-    preceding_entries: [usize; 4],
+    task_priority: [usize; 2],
+    pub allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize,
+    pub free_pages: unsafe extern "efiapi" fn(u64, usize) -> usize,
     pub get_memory_map: unsafe extern "efiapi" fn(
         *mut usize,
         *mut c_void,
@@ -127,6 +129,7 @@ const _: () = {
     assert!(offset_of!(SystemTable, boot_services) == 96);
     assert!(offset_of!(RuntimeServices, get_variable) == 72);
     assert!(offset_of!(RuntimeServices, set_variable) == 88);
+    assert!(offset_of!(BootServices, allocate_pages) == 40);
     assert!(offset_of!(BootServices, get_memory_map) == 56);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, load_image) == 200);

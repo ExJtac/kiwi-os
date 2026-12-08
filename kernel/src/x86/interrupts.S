@@ -193,6 +193,36 @@ kiwi_probe_execute:
     mov qword ptr [rip + kiwi_fixup], 0
     ret
 
+# The stack in rdi is full: its lowest mapped address. One push crosses into
+# the unmapped page below. The CPU cannot push a page-fault frame there, so
+# it raises a double fault on the fault stack, and kiwi_dispatch resumes here.
+.globl kiwi_probe_push
+kiwi_probe_push:
+    lea rax, [rip + 2f]
+    mov [rip + kiwi_fixup], rax
+    mov rdx, rsp
+    mov rsp, rdi
+    push rax
+    mov rsp, rdx
+    mov eax, 1
+    jmp 3f
+2:
+    mov rsp, rdx
+    xor eax, eax
+3:
+    mov qword ptr [rip + kiwi_fixup], 0
+    ret
+
+# Continue the kernel on a new stack: rdi is its top, rsi the entry point and
+# rdx the entry's argument. The entry never returns.
+.globl kiwi_enter
+kiwi_enter:
+    mov rsp, rdi
+    xor ebp, ebp
+    mov rdi, rdx
+    call rsi
+    ud2
+
 .bss
 .p2align 3
 kiwi_resume_stack:

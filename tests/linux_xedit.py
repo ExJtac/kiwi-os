@@ -38,7 +38,7 @@ def verify(args, work):
     disk = work / "xedit.img"
     unpack(args.package, disk)
     options = (work, disk, args.firmware_code, args.firmware_vars, work)
-    with open_workspace(*options, cpu=CPU + ",+rdrand") as ui:
+    with open_workspace(*options, cpu=CPU) as ui:
         write_documents(ui, second=True)
         privacy_window(ui)
 
@@ -62,7 +62,7 @@ def verify(args, work):
     assert read_committed_file(disk, b"other") == ORIGINAL
     print("PASS: Xedit launched only after read consent, and the mouse-triggered save was blocked", flush=True)
 
-    with open_workspace(*options, cpu=CPU + ",+rdrand") as ui:
+    with open_workspace(*options, cpu=CPU) as ui:
         privacy_window(ui)
         open_xedit(ui)
         edit(ui, " blue")
@@ -80,7 +80,7 @@ def verify(args, work):
     assert read_committed_file(disk, b"other") == ORIGINAL
     print("PASS: a separately approved save persisted, and an Xedit fault left the desktop usable", flush=True)
 
-    with open_workspace(*options, cpu=CPU + ",+rdrand") as ui:
+    with open_workspace(*options, cpu=CPU) as ui:
         privacy_window(ui)
         open_xedit(ui)
         assert ui.shot("xedit-reopened") != view

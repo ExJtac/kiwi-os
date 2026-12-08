@@ -2,12 +2,14 @@
 //! window is supervisor-only and covers QEMU RAM, firmware and PCI apertures.
 //! It is data: every page is non-executable except the kernel's own code
 //! section, which is read-only. Page zero is unmapped.
+use super::image::Image;
 use crate::firmware::handoff::MemoryMap;
 use core::arch::{
     asm,
     x86_64::{__cpuid, __cpuid_count},
 };
-use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, read_unaligned, write_bytes};
+use core::ptr::{addr_of_mut, copy_nonoverlapping, write_bytes};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "linux-pilot")]
 pub mod linux;
@@ -35,91 +37,13 @@ static mut KERNEL_ROOT: usize = 0;
 static mut KERNEL_DIRECTORY: usize = 0;
 static mut MMIO_USED: usize = 0;
 static mut PROTECTIONS: u64 = 0;
+/// The unmapped page below each guarded kernel stack. Zero marks a free slot.
+static GUARDS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 
 /// CR4 bits for the supervisor protections Kiwi turns on when the CPU has them.
 pub const UMIP: u64 = 1 << 11;
 pub const SMEP: u64 = 1 << 20;
 pub const SMAP: u64 = 1 << 21;
-
-extern "C" {
-    /// Provided by the PE linker: the first byte of the loaded kernel image.
-    static __ImageBase: u8;
-}
-
-/// The running kernel as firmware loaded it. UEFI copies the PE headers to
-/// the image base, and Secure Boot's signature covers them.
-struct Image {
-    base: usize,
-    size: usize,
-    sections: usize,
-    count: usize,
-}
-
-struct Section {
-    start: usize,
-    end: usize,
-    writable: bool,
-    executable: bool,
-}
-
-impl Image {
-    fn locate() -> Result<Self, &'static str> {
-        const UNREADABLE: &str = "the kernel image headers are not readable";
-        let base = addr_of!(__ImageBase) as usize;
-        let word =
-            |offset: usize| unsafe { read_unaligned((base + offset) as *const u16) } as usize;
-        let long =
-            |offset: usize| unsafe { read_unaligned((base + offset) as *const u32) } as usize;
-        if base % PAGE != 0 || word(0) != 0x5a4d {
-            return Err(UNREADABLE);
-        }
-        let pe = long(0x3c);
-        if pe > PAGE - 0x108 || long(pe) != 0x4550 || word(pe + 24) != 0x20b {
-            return Err(UNREADABLE);
-        }
-        let count = word(pe + 6);
-        let sections = pe + 24 + word(pe + 20);
-        let alignment = long(pe + 24 + 32);
-        let size = long(pe + 24 + 56);
-        let headers = long(pe + 24 + 60);
-        if alignment == 0
-            || alignment % PAGE != 0
-            || size == 0
-            || size % PAGE != 0
-            || headers > size
-            || sections + count * 40 > headers
-            || base + size > IDENTITY_END
-        {
-            return Err(UNREADABLE);
-        }
-        Ok(Self {
-            base,
-            size,
-            sections: base + sections,
-            count,
-        })
-    }
-
-    fn sections(&self) -> impl Iterator<Item = Result<Section, &'static str>> + '_ {
-        (0..self.count).map(move |index| {
-            let header = self.sections + index * 40;
-            let long = |offset: usize| unsafe { read_unaligned((header + offset) as *const u32) };
-            let bytes = long(8).max(long(16)) as usize;
-            let offset = long(12) as usize;
-            let flags = long(36);
-            let end = offset
-                .checked_add(bytes)
-                .filter(|end| offset % PAGE == 0 && *end <= self.size)
-                .ok_or("a kernel image section lies outside the image")?;
-            Ok(Section {
-                start: self.base + offset,
-                end: self.base + end.next_multiple_of(PAGE),
-                writable: flags & 0x8000_0000 != 0,
-                executable: flags & 0x2000_0000 != 0,
-            })
-        })
-    }
-}
 
 pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
     // The reference CPU provides four-level paging and NX. Reject other boot
@@ -216,6 +140,51 @@ pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
 /// The SMEP, SMAP and UMIP bits this boot enabled in CR4.
 pub fn protections() -> u64 {
     unsafe { PROTECTIONS }
+}
+
+/// Erase the copy of the kernel that firmware loaded at `base` and give its
+/// frames to the allocator. No copy of the kernel stays at an address that
+/// firmware chose.
+///
+/// # Safety
+///
+/// The kernel runs from another copy and holds no reference to this one.
+pub unsafe fn retire(base: usize) -> Result<(), &'static str> {
+    let size = Image::locate()?.size;
+    if base % PAGE != 0 || base.checked_add(size).is_none_or(|end| end > IDENTITY_END) {
+        return Err("the firmware copy of the kernel is outside the identity map");
+    }
+    unsafe { write_bytes(base as *mut u8, 0, size) };
+    for index in base.max(0x10_0000) / PAGE..(base + size) / PAGE {
+        #[cfg(feature = "linux-pilot")]
+        if linux::ELF_WINDOW.contains(&(index * PAGE)) {
+            continue;
+        }
+        unsafe { set_free(index, true) };
+    }
+    Ok(())
+}
+
+/// Allocate a kernel stack of `pages` pages above one unmapped page, and
+/// return the top of the stack. A stack that overflows then faults. It cannot
+/// overwrite the memory below it.
+pub fn guarded_stack(pages: usize) -> Result<usize, &'static str> {
+    let slot = GUARDS
+        .iter()
+        .find(|guard| guard.load(Ordering::Relaxed) == 0)
+        .ok_or("too many guarded kernel stacks")?;
+    let guard = allocate(pages + 1).ok_or("no memory for a kernel stack")?;
+    unsafe { set_pages(guard, guard + PAGE, 0)? };
+    slot.store(guard, Ordering::Relaxed);
+    Ok(guard + (pages + 1) * PAGE)
+}
+
+/// The address of the unmapped page below each guarded stack.
+pub fn guards() -> impl Iterator<Item = usize> {
+    GUARDS
+        .iter()
+        .map(|guard| guard.load(Ordering::Relaxed))
+        .filter(|guard| *guard != 0)
 }
 
 /// Give the kernel image its section permissions: code is read-only, and

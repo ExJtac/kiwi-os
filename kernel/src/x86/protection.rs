@@ -1,6 +1,6 @@
 //! Boot-time proof that the CPU enforces the kernel's memory protections.
 //! Each check tries the forbidden access and requires the page fault.
-use super::interrupts::{refused, Access};
+use super::interrupts::{overflow_caught, refused, Access};
 use super::memory::{self, AddressSpace, SMAP, SMEP, UMIP, USER_ENTRY};
 use crate::{process, serial};
 use core::ptr::addr_of;
@@ -71,6 +71,23 @@ pub fn verify() -> Result<(), &'static str> {
     if (process::fault_vector(&READ_DESCRIPTOR_TABLE) == Some(13)) != (active & UMIP != 0) {
         return Err("UMIP does not hide descriptor tables from user mode");
     }
+
+    // Fill each kernel stack and push once more. The CPU must stop the push.
+    let mut stacks = 0;
+    for guard in memory::guards() {
+        let guarded = unsafe {
+            refused(Access::Read, guard).is_some_and(|error| error & 1 == 0)
+                && overflow_caught(guard + memory::PAGE)
+        };
+        if !guarded {
+            return Err("a kernel stack can overflow into other memory");
+        }
+        stacks += 1;
+    }
+    if stacks != 3 {
+        return Err("a kernel stack has no guard page");
+    }
+    serial::line("Kiwi OS: kernel stack guard pages verified");
 
     for (label, wanted) in [
         ("Kiwi OS: CPU protections active:", true),
