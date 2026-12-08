@@ -69,6 +69,11 @@ EXCEPTION 255
 kiwi_interrupt:
     cld
     push rax
+    # A user task can enter with EFLAGS.AC set, which would suspend SMAP.
+    # CLAC needs SMAP itself, so clear the flag in a way every CPU accepts.
+    pushfq
+    and qword ptr [rsp], -0x40001
+    popfq
     push rcx
     push rdx
     push rbx
@@ -141,7 +146,57 @@ kiwi_return_kernel:
     pop rbp
     ret
 
+# Protection probes. Each arms kiwi_fixup, tries one access to the address in
+# rdi, and returns 1 if the CPU allowed it. kiwi_dispatch resumes a refused
+# access at the armed address, which returns 0.
+.globl kiwi_probe_read
+kiwi_probe_read:
+    lea rax, [rip + 2f]
+    mov [rip + kiwi_fixup], rax
+    mov al, [rdi]
+    mov eax, 1
+    jmp 3f
+2:
+    xor eax, eax
+3:
+    mov qword ptr [rip + kiwi_fixup], 0
+    ret
+
+# The write stores the byte it just read, so a missing protection changes nothing.
+.globl kiwi_probe_write
+kiwi_probe_write:
+    lea rax, [rip + 2f]
+    mov [rip + kiwi_fixup], rax
+    mov al, [rdi]
+    mov [rdi], al
+    mov eax, 1
+    jmp 3f
+2:
+    xor eax, eax
+3:
+    mov qword ptr [rip + kiwi_fixup], 0
+    ret
+
+# The target holds a single RET. A refused call leaves its return address on
+# the stack.
+.globl kiwi_probe_execute
+kiwi_probe_execute:
+    lea rax, [rip + 2f]
+    mov [rip + kiwi_fixup], rax
+    call rdi
+    mov eax, 1
+    jmp 3f
+2:
+    add rsp, 8
+    xor eax, eax
+3:
+    mov qword ptr [rip + kiwi_fixup], 0
+    ret
+
 .bss
 .p2align 3
 kiwi_resume_stack:
+    .zero 8
+.globl kiwi_fixup
+kiwi_fixup:
     .zero 8

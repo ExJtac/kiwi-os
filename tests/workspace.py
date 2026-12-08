@@ -14,12 +14,12 @@ import time
 from zipfile import ZipFile
 from zlib import crc32
 
-from boot import qemu_command, terminate
+from boot import CPU, qemu_command, terminate
 from desktop import OVMF, monitor_command, wait_for
 
 
 @contextmanager
-def open_workspace(work, disk, firmware_code, firmware_vars, screenshots, *, cpu="qemu64"):
+def open_workspace(work, disk, firmware_code, firmware_vars, screenshots, *, cpu=CPU):
     with tempfile.TemporaryDirectory(prefix="vm-", dir=work) as boot_directory:
         boot = Path(boot_directory)
         variables = boot / "vars.fd"

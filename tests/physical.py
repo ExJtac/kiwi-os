@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from zlib import crc32
 
+from boot import CPU
 from desktop import monitor_command, wait_for
 from install import Guest, TEST_KEY, check_gpt, digest, disk_image, terminate
 
@@ -78,7 +79,7 @@ def guest(args, work, disk, variables, *, usb=False, decoy=None, hid=False,
     if qmp.exists():
         qmp.unlink()
     command = [
-        "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "qemu64",
+        "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", CPU,
         "-m", "512", "-display", "none", "-vga", "none" if headless else "std",
         "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
         "-qmp", f"unix:{qmp},server=on,wait=off",

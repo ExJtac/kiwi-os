@@ -71,6 +71,9 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
         fail(message);
     }
     serial::line("Kiwi OS: isolated processes passed timer preemption, IPC and fault recovery");
+    if let Err(message) = x86::protection::verify() {
+        fail(message);
+    }
     x86::interrupts::enable();
     let mut devices = virtio::Devices::discover();
     let mut native_disks = nvme::discover();

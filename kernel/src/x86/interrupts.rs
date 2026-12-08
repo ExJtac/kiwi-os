@@ -184,6 +184,37 @@ extern "sysv64" {
     fn kiwi_vector_255();
     fn kiwi_load_tables(gdt: *const DescriptorTable, idt: *const DescriptorTable);
     pub fn kiwi_run_user(frame: *const Frame, fp: *const FloatingPoint);
+    fn kiwi_probe_read(address: usize) -> u64;
+    fn kiwi_probe_write(address: usize) -> u64;
+    fn kiwi_probe_execute(address: usize) -> u64;
+    static mut kiwi_fixup: u64;
+}
+
+static mut REFUSED: u64 = 0;
+
+#[derive(Clone, Copy)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+/// Try one kernel-mode access that the page tables must refuse. Return the
+/// page-fault error code, or `None` if the CPU allowed the access.
+///
+/// # Safety
+///
+/// Interrupt tables are loaded and interrupts are masked. For `Execute`, the
+/// address holds a RET instruction if it is mapped at all.
+pub unsafe fn refused(access: Access, address: usize) -> Option<u64> {
+    let allowed = unsafe {
+        match access {
+            Access::Read => kiwi_probe_read(address),
+            Access::Write => kiwi_probe_write(address),
+            Access::Execute => kiwi_probe_execute(address),
+        }
+    };
+    (allowed == 0).then_some(unsafe { REFUSED })
 }
 
 pub fn initialize() {
@@ -291,8 +322,20 @@ extern "sysv64" fn kiwi_dispatch(frame: &mut Frame, fp: &mut FloatingPoint) -> u
     if frame.vector == CLOCK {
         return 1;
     }
+    // A protection probe armed a resume address for the one access it tries.
+    let fixup = unsafe { kiwi_fixup };
+    if frame.vector == 14 && fixup != 0 {
+        unsafe {
+            kiwi_fixup = 0;
+            REFUSED = frame.error;
+        }
+        frame.rip = fixup;
+        return 1;
+    }
     serial::write("Kiwi OS: fatal kernel interrupt ");
     serial::decimal(frame.vector);
+    serial::write(", error ");
+    serial::decimal(frame.error);
     serial::write(", RIP ");
     serial::decimal(frame.rip);
     serial::line("");
