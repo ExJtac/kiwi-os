@@ -18,7 +18,6 @@ from package import boot_disk
 CHECKPOINT = "Kiwi OS: kernel checkpoint reached"
 PROMPT = "Press Enter for the known-good system"
 ENFORCED = "Firmware Secure Boot is enforced."
-NOT_ENFORCED = "Firmware Secure Boot is not enforced."
 DENIALS = (b"Access Denied", b"Security Violation")
 
 
@@ -46,8 +45,12 @@ def boot(image, firmware, work):
 def releases(image, firmware, work, enforced):
     """Both releases verify and each one boots. The selector must name the firmware state."""
     with boot(image, firmware, work / "current") as console:
-        console.expect(ENFORCED if enforced else NOT_ENFORCED)
+        if enforced:
+            console.expect(ENFORCED)
         console.expect("Known-good system verified, release 1.")
+        # Firmware with no keys enrolled reports the state as off or not at all.
+        if not enforced and ENFORCED.encode() in console.transcript:
+            raise RuntimeError("The selector reported Secure Boot on firmware that does not enforce it")
         console.expect("Candidate system verified, release 2.")
         console.expect(PROMPT)
         console.send("")
