@@ -14,6 +14,9 @@ const TRUST: &[u8; 32] = include_bytes!(env!("KIWI_RELEASE_KEY_FILE"));
 const MAGIC: &[u8; 8] = b"KIWISYS1";
 const HEADER: usize = 52;
 const SIGNATURE: usize = 64;
+const ERROR: usize = 1 << (usize::BITS - 1);
+const ACCESS_DENIED: usize = ERROR | 15;
+const SECURITY_VIOLATION: usize = ERROR | 26;
 const CURRENT: Image = Image {
     label: "Known-good",
     bytes: include_bytes!(env!("KIWI_CURRENT_IMAGE")),
@@ -48,7 +51,9 @@ impl Image {
         (actual == self.manifest[20..HEADER]).then_some(generation)
     }
 
-    fn boot(&self, boot: &BootServices, parent: Handle) -> usize {
+    /// Start the image. `Err` holds the status of a firmware that did not
+    /// load it. `Ok` holds the status of an image that started and returned.
+    fn boot(&self, boot: &BootServices, parent: Handle) -> Result<usize, usize> {
         let mut child = ptr::null_mut();
         let status = unsafe {
             (boot.load_image)(
@@ -67,7 +72,7 @@ impl Image {
                     (boot.unload_image)(child);
                 }
             }
-            return error;
+            return Err(error);
         }
         let mut length = 0;
         let mut details = ptr::null_mut();
@@ -81,7 +86,7 @@ impl Image {
         unsafe {
             (boot.unload_image)(child);
         }
-        status
+        Ok(status)
     }
 }
 
@@ -97,6 +102,17 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> usize 
         return 1;
     };
     let _ = writeln!(console, "\nKiwi recovery | Offline system verification\n");
+    // The release signature below is checked either way. This line says
+    // whether the firmware also checked this selector and checks each image.
+    let _ = writeln!(
+        console,
+        "{}",
+        match firmware::secure_boot(system) {
+            Some(true) => "Firmware Secure Boot is enforced.",
+            Some(false) => "Firmware Secure Boot is not enforced.",
+            None => "Firmware does not report a Secure Boot state.",
+        }
+    );
     let Ok(key) = VerifyingKey::from_bytes(TRUST) else {
         return 1;
     };
@@ -130,11 +146,17 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> usize 
     if use_candidate {
         if let Some(generation) = candidate {
             let _ = writeln!(console, "Booting candidate release {generation}.");
-            let status = CANDIDATE.boot(boot, image);
-            let _ = writeln!(
-                console,
-                "Candidate returned status {status:#x}. Booting the known-good system."
-            );
+            let _ = match CANDIDATE.boot(boot, image) {
+                Err(ACCESS_DENIED | SECURITY_VIOLATION) => {
+                    writeln!(console, "Firmware refused the candidate signature.")
+                }
+                Err(status) => writeln!(
+                    console,
+                    "Firmware did not load the candidate, status {status:#x}."
+                ),
+                Ok(status) => writeln!(console, "Candidate returned status {status:#x}."),
+            };
+            let _ = writeln!(console, "Booting the known-good system.");
         } else {
             let _ = writeln!(
                 console,
@@ -143,10 +165,10 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> usize 
         }
     }
     let _ = writeln!(console, "Booting known-good release {current}.");
-    let status = CURRENT.boot(boot, image);
+    let (Ok(status) | Err(status)) = CURRENT.boot(boot, image);
     let _ = writeln!(
         console,
-        "Known-good system returned to firmware with status {status:#x}."
+        "Known-good system did not take over, status {status:#x}."
     );
     1
 }

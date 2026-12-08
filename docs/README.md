@@ -20,7 +20,7 @@ The native app runner grants file reads through the broker. It blocks camera, mi
 
 **Local performance tuning** is off by default. Enable it in Settings to adapt window launch animations to locally measured render times. It keeps the measurements in memory, sends no telemetry, and preserves the reduced-motion preference. Local AI models and optional IP masking are future milestones.
 
-Use the separate recovery image to check signed system releases from a firmware-booted environment. Its menu boots the verified known-good image by default and lets you try a newer signed candidate. It refuses a damaged or unverified candidate and falls back to the known-good image. Recovery uses a copy of each system image and does not edit the installed disk or firmware keys. If a candidate fails after firmware handoff, reboot the recovery media and choose the known-good image. Automatic promotion, booting a previous slot after unattended kernel failures, disk encryption, and OS-wide tamper monitoring remain open.
+Use the separate recovery image to check signed system releases from a firmware-booted environment. Its menu boots the verified known-good image by default and lets you try a newer signed candidate. It refuses a damaged or unverified candidate and falls back to the known-good image. It also reports whether the firmware enforces Secure Boot. When it does, the firmware checks the owner signature of the selector and of each image before it starts. Recovery uses a copy of each system image and does not edit the installed disk or firmware keys. If a candidate fails after firmware handoff, reboot the recovery media and choose the known-good image. Automatic promotion, booting a previous slot after unattended kernel failures, disk encryption, and OS-wide tamper monitoring remain open.
 
 ## Section 6 native apps and SDK preview
 
@@ -165,7 +165,14 @@ python3 -B tools/package.py "$kiwi_build_dir/kiwi-recovery.efi" \
   --output "$kiwi_build_dir/recovery-vm"
 ```
 
-The Secure Boot tests use disposable OVMF variables enrolled with a test certificate. Real firmware enrollment and physical Secure Boot hardware remain outside the lab profile.
+[The Secure Boot test](../tests/secure_boot.py) runs on every pull request. It makes a throwaway owner key and enrolls it in a copy of the OVMF variables as the platform key, the key exchange key and the only allowed signer. It then boots OVMF with Secure Boot enforced:
+
+- The firmware starts the kernel signed with the owner key.
+- The firmware refuses an unsigned kernel, a kernel signed with a key that is not enrolled, and a signed kernel changed after signing. No Kiwi code runs in these three boots.
+- The signed recovery selector reports that the firmware enforces Secure Boot, boots both releases, and blocks a candidate changed after its release manifest was sealed.
+- The firmware refuses a candidate that has a valid release manifest and no owner signature. The selector then boots the known-good release.
+
+The test needs `virt-fw-vars` from the `python3-virt-firmware` package. Run it with `python3 -B tests/secure_boot.py "$kiwi_build_dir/x86_64-unknown-uefi/release/kiwi.efi"`. Enrolling keys in real firmware and physical Secure Boot hardware remain outside the lab profile.
 
 ## Section 4 USB, NVMe, and dual boot preview
 

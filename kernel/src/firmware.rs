@@ -15,6 +15,38 @@ pub type Handle = *mut c_void;
 #[repr(C)]
 pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 
+/// The namespace of the variables the UEFI specification defines.
+pub const GLOBAL_VARIABLE: Guid = Guid(
+    0x8be4df61,
+    0x93ca,
+    0x11d2,
+    [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c],
+);
+const SECURE_BOOT: [u16; 11] = [83, 101, 99, 117, 114, 101, 66, 111, 111, 116, 0];
+
+/// Whether the firmware checks signatures before it starts an image. `None`
+/// when the firmware does not say. The firmware owns this variable and an
+/// image cannot change it.
+pub fn secure_boot(system: &SystemTable) -> Option<bool> {
+    let runtime = unsafe { system.runtime_services.as_ref() }?;
+    let mut value = 0u8;
+    let mut size = 1;
+    let status = unsafe {
+        (runtime.get_variable)(
+            SECURE_BOOT.as_ptr(),
+            &GLOBAL_VARIABLE,
+            core::ptr::null_mut(),
+            &mut size,
+            (&raw mut value).cast(),
+        )
+    };
+    match (status, size, value) {
+        (EFI_SUCCESS, 1, 0) => Some(false),
+        (EFI_SUCCESS, 1, 1) => Some(true),
+        _ => None,
+    }
+}
+
 pub const GRAPHICS_OUTPUT: Guid = Guid(
     0x9042a9de,
     0x23dc,

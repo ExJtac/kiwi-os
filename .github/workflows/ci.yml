@@ -118,6 +118,11 @@ jobs:
             --candidate "$image" --candidate-manifest "$recovery/2.manifest" \
             --public-key "$recovery/public.pem" --output "$recovery/kiwi-recovery.efi"
           python3 -B tests/system_integrity.py "$recovery/kiwi-recovery.efi"
+      - name: Secure Boot with an enrolled owner key
+        shell: bash
+        run: |
+          # The owner key is made for this run and enrolled in a copy of the OVMF variables.
+          python3 -B tests/secure_boot.py "$B/x86_64-unknown-uefi/release/kiwi.efi"
 
   installer:
     name: x86-64 installer, USB and NVMe
