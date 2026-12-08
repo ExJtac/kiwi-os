@@ -11,15 +11,15 @@ import tempfile
 import time
 
 
-def qemu_command(firmware_code, guest_vars, memory_mib, disk, serial="stdio"):
+def qemu_command(firmware_code, guest_vars, memory_mib, disk, serial="stdio", *, writable=False, cpu="qemu64"):
     return [
         "qemu-system-x86_64", "-machine", "q35,accel=tcg",
-        "-m", str(memory_mib), "-display", "none", "-serial", serial,
+        "-cpu", cpu, "-smp", "1", "-m", str(memory_mib), "-display", "none", "-serial", serial,
         "-monitor", "none", "-nic", "none", "-no-reboot",
         "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={firmware_code}",
         "-drive", f"if=pflash,unit=1,format=raw,file={guest_vars}",
-        "-drive", f"if=none,id=efi-disk,format=raw,readonly=on,file={disk}",
-        "-device", "virtio-blk-pci,drive=efi-disk",
+        "-drive", f"if=none,id=efi-disk,format=raw,readonly={'off' if writable else 'on'},file={disk}",
+        "-device", "virtio-blk-pci,drive=efi-disk,disable-modern=on",
     ]
 
 
@@ -70,6 +70,8 @@ def boot(image, firmware_code, firmware_vars, memory_mib):
     markers = (
         b"Kiwi OS: loader started",
         b"Kiwi OS: firmware boot services exited",
+        b"Kiwi OS: kernel page tables active",
+        b"Kiwi OS: isolated processes passed timer preemption, IPC and fault recovery",
         b"Kiwi OS: kernel checkpoint reached",
     )
     positions = [transcript.find(marker) for marker in markers]
@@ -80,7 +82,7 @@ def boot(image, firmware_code, firmware_vars, memory_mib):
     usable_pages = int(pages.group(1))
     if not 0 < usable_pages < memory_mib * 256:
         raise RuntimeError(f"Invalid conventional memory count: {usable_pages}")
-    print(f"PASS: {memory_mib} MiB VM, firmware handoff complete, {usable_pages} conventional pages")
+    print(f"PASS: {memory_mib} MiB VM, firmware handoff and isolated processes verified, {usable_pages} conventional pages")
     return usable_pages
 
 

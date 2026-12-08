@@ -43,7 +43,7 @@ def monitor_command(wire, name, arguments=None):
     raise RuntimeError(f"QEMU monitor closed during {name}")
 
 
-def verify(package, screenshots):
+def verify(package, screenshots, firmware_code, firmware_vars, width, height):
     with tempfile.TemporaryDirectory(prefix="kiwi-desktop-") as temporary:
         work = Path(temporary)
         disk = work / "disk.img"
@@ -55,10 +55,10 @@ def verify(package, screenshots):
             with archive.open("Kiwi-OS-x86_64.img") as source, disk.open("wb") as target:
                 shutil.copyfileobj(source, target)
         vars_path = work / "vars.fd"
-        shutil.copyfile(OVMF / "OVMF_VARS_4M.fd", vars_path)
+        shutil.copyfile(firmware_vars, vars_path)
         serial_path = work / "serial.log"
         monitor_path = work / "qmp.sock"
-        command = qemu_command(OVMF / "OVMF_CODE_4M.fd", vars_path, 512, disk, f"file:{serial_path}")
+        command = qemu_command(firmware_code, vars_path, 512, disk, f"file:{serial_path}")
         command.extend(["-vga", "std", "-qmp", f"unix:{monitor_path},server=on,wait=off"])
 
         def serial():
@@ -87,20 +87,44 @@ def verify(package, screenshots):
                             })
                             wait_for(process, lambda: marker in serial()[start:], marker)
 
-                        def capture(name):
+                        def capture(name, after=None):
                             destination = screenshots / (name + ".ppm")
-                            monitor_command(wire, "screendump", {"filename": str(destination)})
-                            pixels = destination.read_bytes()
-                            if not pixels.startswith(b"P6\n1024 768\n"):
-                                raise RuntimeError(f"Unexpected screen format in {destination}")
-                            return hashlib.sha256(pixels).digest()
+
+                            def dump():
+                                monitor_command(wire, "screendump", {"filename": str(destination)})
+                                pixels = destination.read_bytes()
+                                if not pixels.startswith(f"P6\n{width} {height}\n".encode()):
+                                    raise RuntimeError(f"Unexpected screen format in {destination}")
+                                return hashlib.sha256(pixels).digest()
+
+                            if after is None:
+                                return dump()
+                            # Kiwi logs a view change before it draws the frame, and a new
+                            # window animates open. Wait for a steady frame that replaced `after`.
+                            frames = [dump()]
+
+                            def settled():
+                                frames.append(dump())
+                                return frames[-1] != after and frames[-1] == frames[-2]
+
+                            wait_for(process, settled, f"a new steady frame for {name}")
+                            return frames[-1]
 
                         home = capture("kiwi-home")
+                        assert "PS/2 mouse ready" in serial(), "Kiwi did not initialize the mouse"
+                        monitor_command(wire, "input-send-event", {"events": [
+                            {"type": "rel", "data": {"axis": "x", "value": 59}},
+                            {"type": "rel", "data": {"axis": "y", "value": 24}},
+                        ]})
+                        wait_for(process, lambda: "pointer motion displayed" in serial(), "mouse pointer movement")
+                        pointer = capture("kiwi-pointer")
+                        if home == pointer:
+                            raise RuntimeError("Mouse motion did not change the framebuffer")
                         key("ret", "selected " + unescape(projects[0]))
                         key("down", "selected " + unescape(projects[1]))
-                        apps = capture("kiwi-apps")
+                        apps = capture("kiwi-apps", after=pointer)
                         key("3", "view privacy")
-                        privacy = capture("kiwi-privacy")
+                        privacy = capture("kiwi-privacy", after=apps)
                         key("esc", "view home")
                         if len({home, apps, privacy}) != 3:
                             raise RuntimeError("Navigation did not change the graphical output")
@@ -108,16 +132,21 @@ def verify(package, screenshots):
                 raise RuntimeError(f"{error}\n{serial()}\n{(work / 'qemu.log').read_text()}") from error
             finally:
                 terminate(process)
-    print("PASS: packaged disk boot, 1024x768 GUI, keyboard navigation, catalog selection, return to Overview")
+    print(f"PASS: packaged disk boot, {width}x{height} GUI, mouse motion, keyboard navigation and catalog selection")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
     parser.add_argument("--screenshots", type=Path, required=True)
+    parser.add_argument("--firmware-code", type=Path, default=OVMF / "OVMF_CODE_4M.fd")
+    parser.add_argument("--firmware-vars", type=Path, default=OVMF / "OVMF_VARS_4M.fd")
+    parser.add_argument("--width", type=int, default=1024)
+    parser.add_argument("--height", type=int, default=768)
     args = parser.parse_args()
     args.screenshots.mkdir(parents=True, exist_ok=True)
-    verify(args.package, args.screenshots.resolve())
+    verify(args.package, args.screenshots.resolve(),
+           args.firmware_code, args.firmware_vars, args.width, args.height)
 
 
 if __name__ == "__main__":

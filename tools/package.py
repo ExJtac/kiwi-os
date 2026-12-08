@@ -3,7 +3,9 @@
 import argparse
 from html import escape
 from pathlib import Path
+import struct
 import subprocess
+from zlib import crc32
 from shutil import copyfileobj, which
 import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -15,7 +17,11 @@ DISK_BYTES = 80 * 1024 * 1024
 SECTOR_BYTES = 512
 START_SECTOR = 2048
 LAST_SECTOR = DISK_BYTES // SECTOR_BYTES - 34
-ARCHIVE_NAME = "Kiwi-OS-0.2.0-x86_64-UEFI.zip"
+DATA_START = (DISK_BYTES - 4 * 1024 * 1024) // SECTOR_BYTES
+DATA_GUID = "d17f426a-3289-4fd7-98ea-d16b5ab93b07"
+FONT_LICENSE = ROOT / "kernel/assets/OFL-Inter.txt"
+BOOT_FILE = {"x86_64": "BOOTX64.EFI", "aarch64": "BOOTAA64.EFI"}
+ARCHIVE_NAME = "Kiwi-OS-0.2.0-{arch}-UEFI.zip"
 
 START = """Kiwi OS 0.2.0 • Graphical preview
 
@@ -33,11 +39,23 @@ Boot Kiwi
   on physical PCs are outside this preview's verification scope.
 
 In Kiwi
-  Press 1, 2, or 3 to switch between Overview, CAS-TX apps, and Privacy.
-  Use Left and Right to move between views, and Up and Down to select an app.
-  Press Enter on Overview to browse and Esc to return to Overview.
+  Press F2 to search apps. F3 opens Files, F4 opens Editor, and F5 opens
+  Terminal. F6 opens Settings, and F7 opens Quick settings. Alt+Tab switches
+  windows. F11 maximizes a window and Alt+F4 closes it.
+  Attach the disk read-write to let Ctrl+S save to its Kiwi data partition.
+  Keep the same disk image when rebooting so your files stay available.
 
 SHA256SUMS.txt contains the digest of the downloaded ZIP.
+"""
+
+
+ARM_START = """Kiwi OS 0.2.0 • Native ARM64 boot preview
+
+Attach Kiwi-OS-aarch64.img to a disposable ARM64 UEFI QEMU virt machine.
+Use a PL011 serial console to see the firmware handoff and memory checkpoint.
+This preview contains the native ARM64 boot kernel and the offline CAS-TX
+catalog. The Kiwi desktop, storage driver, input and network are still x86-64
+features. This ARM64 build has not been tested in Parallels.
 """
 
 
@@ -113,7 +131,7 @@ platform.addEventListener('change', filter);
     return page.replace("CATALOG_URL", CATALOG).replace("PROJECT_COUNT", str(len(entries))).replace("CARDS", "".join(cards))
 
 
-def boot_disk(image, disk):
+def boot_disk(image, disk, arch="x86_64", app=None):
     with disk.open("xb") as stream:
         stream.truncate(DISK_BYTES)
 
@@ -123,35 +141,63 @@ def boot_disk(image, disk):
     partition_tool = which("sgdisk") or "/usr/sbin/sgdisk"
     if not Path(partition_tool).is_file():
         raise SystemExit("Install gdisk, which provides sgdisk, to package Kiwi.")
-    run(partition_tool, "--clear", f"--new=1:{START_SECTOR}:{LAST_SECTOR}",
-        "--typecode=1:ef00", "--change-name=1:Kiwi boot", str(disk))
+    run(partition_tool, "--clear", f"--new=1:{START_SECTOR}:{DATA_START - 1}",
+        "--typecode=1:ef00", "--change-name=1:Kiwi boot",
+        f"--new=2:{DATA_START}:{LAST_SECTOR}", f"--typecode=2:{DATA_GUID}",
+        "--change-name=2:Kiwi files", str(disk))
     partition = f"{disk}@@{START_SECTOR * SECTOR_BYTES}"
-    run("mformat", "-i", partition, "-F", "-T", str(LAST_SECTOR - START_SECTOR + 1), "::")
+    run("mformat", "-i", partition, "-F", "-T", str(DATA_START - START_SECTOR), "::")
     run("mmd", "-i", partition, "::/EFI")
     run("mmd", "-i", partition, "::/EFI/BOOT")
-    run("mcopy", "-i", partition, str(image), "::/EFI/BOOT/BOOTX64.EFI")
+    run("mcopy", "-i", partition, str(image), f"::/EFI/BOOT/{BOOT_FILE[arch]}")
+    with disk.open("r+b") as stream:
+        stream.seek(DATA_START * SECTOR_BYTES)
+        stream.write(b"KIWIFS01")
+        if app is not None:
+            stream.seek((DATA_START + 1) * SECTOR_BYTES)
+            stream.write(inbox_record(app))
+
+
+def inbox_record(data):
+    if not 1 <= len(data) <= 456:
+        raise ValueError("Kiwi app packages must fit in a single volume record")
+    name = b"app.kapp"
+    sector = bytearray(SECTOR_BYTES)
+    sector[:8] = b"KIWIFILE"
+    struct.pack_into("<Q", sector, 8, 1)
+    struct.pack_into("<HB", sector, 20, len(data), len(name))
+    sector[24:24 + len(name)] = name
+    sector[56:56 + len(data)] = data
+    struct.pack_into("<I", sector, 16, crc32(sector))
+    return sector
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("--output", type=Path, required=True, help="Directory for the ZIP")
+    parser.add_argument("--arch", choices=BOOT_FILE, default="x86_64")
+    parser.add_argument("--app", type=Path, help="Stage one offline signed Kiwi app")
     args = parser.parse_args()
+    if args.app and args.arch != "x86_64":
+        parser.error("The offline app runtime requires x86-64")
+    app = args.app.read_bytes() if args.app else None
     entries = load_snapshot(ROOT / "catalog/projects.tsv")
     if not entries:
         parser.error("The CAS-TX catalog is empty")
     args.output.mkdir(parents=True, exist_ok=True)
-    archive = args.output / ARCHIVE_NAME
+    archive = args.output / ARCHIVE_NAME.format(arch=args.arch)
     if archive.exists():
         parser.error(f"Package already exists: {archive}")
     with tempfile.TemporaryDirectory(prefix="kiwi-package-") as temporary:
-        disk = Path(temporary) / "Kiwi-OS-x86_64.img"
-        boot_disk(args.image.resolve(strict=True), disk)
-        staged = Path(temporary) / ARCHIVE_NAME
+        disk = Path(temporary) / f"Kiwi-OS-{args.arch}.img"
+        boot_disk(args.image.resolve(strict=True), disk, args.arch, app)
+        staged = Path(temporary) / archive.name
         with ZipFile(staged, "x", compression=ZIP_DEFLATED, compresslevel=6) as bundle:
             bundle.write(disk, disk.name)
             bundle.writestr("CAS-TX Apps.html", browser_catalog(entries))
-            bundle.writestr("Start Here.txt", START)
+            bundle.writestr("Start Here.txt", START if args.arch == "x86_64" else ARM_START)
+            bundle.write(FONT_LICENSE, "Font License.txt")
         with staged.open("rb") as source, archive.open("xb") as output:
             try:
                 copyfileobj(source, output)

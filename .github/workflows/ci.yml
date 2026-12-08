@@ -1,0 +1,202 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  B: /tmp/kiwi-build
+  CARGO: cargo build --manifest-path kernel/Cargo.toml --release --locked
+
+# Debian trixie is the build host only. It matches the documented build and
+# provides the pinned packages for the optional Linux pilots. The standard
+# Kiwi image contains no Debian code.
+jobs:
+  lint:
+    name: Format and Clippy
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - name: Check formatting
+        run: cargo fmt --manifest-path kernel/Cargo.toml --check
+      - name: Clippy on every self-contained variant
+        shell: bash
+        run: |
+          clippy() {
+            CARGO_TARGET_DIR="$B/clippy" cargo clippy --manifest-path kernel/Cargo.toml \
+              --release --locked "$@" -- -D warnings
+          }
+          clippy --target x86_64-unknown-uefi --bin kiwi
+          clippy --target x86_64-unknown-uefi --features section1-probe --bin kiwi
+          clippy --target x86_64-unknown-uefi --features privacy-probe --bin kiwi
+          clippy --target aarch64-unknown-uefi --features arm-preview --bin kiwi-arm64
+          CARGO_TARGET_DIR="$B" $CARGO --target x86_64-unknown-uefi --bin kiwi
+          export KIWI_INSTALL_PAYLOAD="$B/x86_64-unknown-uefi/release/kiwi.efi"
+          clippy --target x86_64-unknown-uefi --features installer --bin kiwi-installer
+
+  desktop:
+    name: x86-64 boot, desktop and apps
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - name: Build and boot
+        shell: bash
+        run: |
+          CARGO_TARGET_DIR="$B" $CARGO --target x86_64-unknown-uefi --bin kiwi
+          image="$B/x86_64-unknown-uefi/release/kiwi.efi"
+          python3 -B tests/boot.py "$image"
+          python3 -B tools/package.py "$image" --output "$B"
+      - name: Desktop and workspace
+        shell: bash
+        run: |
+          package=$(echo "$B"/Kiwi-OS-*-x86_64-UEFI.zip)
+          python3 -B tests/desktop.py "$package" --screenshots "$B/screens"
+          python3 -B tests/workspace.py "$package" --screenshots "$B/workspace"
+      - name: Storage and network lab
+        shell: bash
+        run: |
+          CARGO_TARGET_DIR="$B/probe" $CARGO --target x86_64-unknown-uefi \
+            --features section1-probe --bin kiwi
+          probe="$B/probe/x86_64-unknown-uefi/release/kiwi.efi"
+          python3 -B tests/section1.py "$probe" \
+            --standard-image "$B/x86_64-unknown-uefi/release/kiwi.efi"
+          python3 -B tools/package.py "$probe" --output "$B/alternate"
+          python3 -B tests/desktop.py "$B"/alternate/Kiwi-OS-*-x86_64-UEFI.zip \
+            --width 800 --height 600 --screenshots "$B/alternate/screens"
+      - name: App consent with signed and tampered packages
+        shell: bash
+        run: |
+          # The signing key is a throwaway made for this run.
+          app="$B/app"
+          mkdir -p "$app"
+          openssl genpkey -algorithm ed25519 -out "$app/key.pem"
+          openssl pkey -in "$app/key.pem" -pubout -out "$app/public.pem"
+          as --64 -msyntax=intel -mnaked-reg sdk/examples/inspector.s -o "$app/inspector.o"
+          objcopy -O binary -j .text "$app/inspector.o" "$app/inspector.bin"
+          python3 -B tools/kiwi_app.py sign "$app/inspector.bin" --name "Signed Inspector" \
+            --permission read-file --key "$app/key.pem" --output "$app/inspector.kapp"
+          python3 -B tools/kiwi_app.py verify "$app/inspector.kapp" --key "$app/public.pem"
+          python3 -c 'import sys; data = bytearray(open(sys.argv[1], "rb").read()); data[-1] ^= 1; open(sys.argv[2], "wb").write(data)' \
+            "$app/inspector.kapp" "$app/tampered.kapp"
+          KIWI_APP_PUBLIC_KEY="$(python3 -B tools/kiwi_app.py public-hex "$app/public.pem")" \
+            CARGO_TARGET_DIR="$app/build" $CARGO --target x86_64-unknown-uefi --bin kiwi
+          trusting="$app/build/x86_64-unknown-uefi/release/kiwi.efi"
+          python3 -B tools/package.py "$trusting" --app "$app/inspector.kapp" --output "$app/signed"
+          python3 -B tools/package.py "$trusting" --app "$app/tampered.kapp" --output "$app/tampered"
+          python3 -B tests/private_apps.py "$app"/signed/Kiwi-OS-*-x86_64-UEFI.zip \
+            --signed "$app"/signed/Kiwi-OS-*-x86_64-UEFI.zip \
+            --tampered "$app"/tampered/Kiwi-OS-*-x86_64-UEFI.zip
+      - name: Signed recovery and rollback
+        shell: bash
+        run: |
+          # The release key is a throwaway made for this run.
+          recovery="$B/recovery"
+          image="$B/x86_64-unknown-uefi/release/kiwi.efi"
+          mkdir -p "$recovery"
+          openssl genpkey -algorithm ed25519 -out "$recovery/key.pem"
+          openssl pkey -in "$recovery/key.pem" -pubout -out "$recovery/public.pem"
+          for release in 1 2; do
+            python3 -B tools/secure_media.py seal "$image" --release "$release" \
+              --key "$recovery/key.pem" --output "$recovery/$release.manifest"
+          done
+          python3 -B tools/secure_media.py build-recovery \
+            --current "$image" --current-manifest "$recovery/1.manifest" \
+            --candidate "$image" --candidate-manifest "$recovery/2.manifest" \
+            --public-key "$recovery/public.pem" --output "$recovery/kiwi-recovery.efi"
+          python3 -B tests/system_integrity.py "$recovery/kiwi-recovery.efi"
+
+  installer:
+    name: x86-64 installer, USB and NVMe
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - name: Build install media
+        shell: bash
+        run: |
+          CARGO_TARGET_DIR="$B" $CARGO --target x86_64-unknown-uefi --bin kiwi
+          python3 -B tools/install_media.py "$B/x86_64-unknown-uefi/release/kiwi.efi" \
+            --output "$B/Kiwi-OS-x86_64-installer.iso" \
+            --usb-output "$B/Kiwi-OS-x86_64-USB.img" \
+            --interrupt-fixture "$B/interruption-fixture.iso"
+      - name: Install, reboot and resume an interrupted install
+        run: |
+          python3 -B tests/install.py "$B/Kiwi-OS-x86_64-installer.iso" \
+            --interrupt-iso "$B/interruption-fixture.iso"
+      - name: USB install with NVMe storage
+        run: python3 -B tests/physical.py "$B/Kiwi-OS-x86_64-USB.img"
+
+  arm64:
+    name: ARM64 boot preview
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - name: Build, install and boot
+        shell: bash
+        run: |
+          CARGO_TARGET_DIR="$B" $CARGO --target aarch64-unknown-uefi \
+            --features arm-preview --bin kiwi-arm64
+          image="$B/aarch64-unknown-uefi/release/kiwi-arm64.efi"
+          python3 -B tools/package.py "$image" --arch aarch64 --output "$B"
+          python3 -B tools/install_media.py "$image" --arch aarch64 \
+            --output "$B/Kiwi-OS-aarch64-installer.iso"
+          python3 -B tests/install.py --arm-iso "$B/Kiwi-OS-aarch64-installer.iso"
+
+  linux-pilot:
+    name: Optional Linux pilots
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - name: Fetch the pinned Debian guest programs
+        shell: bash
+        run: |
+          # The loader accepts only these exact builds. A Debian point release
+          # that replaces them fails here, before any Kiwi code is built.
+          apt-get install -y --no-install-recommends x11-apps
+          mkdir -p "$B"
+          cd "$B"
+          apt-get download 'busybox-static:amd64=1:1.37.0-6+b9' 'x11-apps:amd64=7.7+11+b1'
+          dpkg-deb -x ./busybox-static_*_amd64.deb debian
+          dpkg-deb -x ./x11-apps_*_amd64.deb x11
+      - name: BusyBox in the file sandbox
+        shell: bash
+        run: |
+          export KIWI_LINUX_BUSYBOX="$B/debian/usr/bin/busybox"
+          python3 -B tests/linux_pilot.py --write-fault-fixture "$B/fault.elf"
+          KIWI_LINUX_FAULT_FIXTURE="$B/fault.elf" CARGO_TARGET_DIR="$B/pilot-build" \
+            $CARGO --target x86_64-unknown-uefi --features linux-pilot-probe --bin kiwi
+          python3 -B tools/package.py "$B/pilot-build/x86_64-unknown-uefi/release/kiwi.efi" \
+            --output "$B/pilot"
+          python3 -B tests/linux_pilot.py --package "$B"/pilot/Kiwi-OS-*-x86_64-UEFI.zip
+      - name: Xedit with brokered saves
+        shell: bash
+        run: |
+          export KIWI_LINUX_BUSYBOX="$B/debian/usr/bin/busybox"
+          python3 -B tools/xedit_bundle.py "$B/x11" --system-root / --output "$B/xedit.bundle"
+          KIWI_XEDIT_BUNDLE="$B/xedit.bundle" CARGO_TARGET_DIR="$B/xedit-build" \
+            $CARGO --target x86_64-unknown-uefi --features linux-xedit-probe --bin kiwi
+          python3 -B tools/package.py "$B/xedit-build/x86_64-unknown-uefi/release/kiwi.efi" \
+            --output "$B/xedit"
+          python3 -B tests/linux_xedit.py "$B"/xedit/Kiwi-OS-*-x86_64-UEFI.zip

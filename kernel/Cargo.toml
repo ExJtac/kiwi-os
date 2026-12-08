@@ -3,7 +3,42 @@ name = "kiwi"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
+license = "GPL-3.0-or-later"
 publish = false
+
+[dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+# `force-soft` keeps SHA-256 on the portable backend. The SHA-NI backend enables
+# SSE target features, which rustc reports as unsupported on the UEFI target
+# and will reject in a future release.
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[features]
+section1-probe = []
+privacy-probe = []
+linux-pilot = []
+linux-pilot-probe = ["linux-pilot"]
+linux-xedit = ["linux-pilot"]
+linux-xedit-probe = ["linux-xedit"]
+recovery = []
+installer = []
+installer-interrupt = ["installer"]
+arm-preview = []
+
+[[bin]]
+name = "kiwi-installer"
+path = "src/installer/main.rs"
+required-features = ["installer"]
+
+[[bin]]
+name = "kiwi-arm64"
+path = "src/arm/main.rs"
+required-features = ["arm-preview"]
+
+[[bin]]
+name = "kiwi-recovery"
+path = "src/recovery/main.rs"
+required-features = ["recovery"]
 
 [profile.dev]
 panic = "abort"
