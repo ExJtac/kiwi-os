@@ -87,13 +87,28 @@ def verify(package, screenshots, firmware_code, firmware_vars, width, height):
                             })
                             wait_for(process, lambda: marker in serial()[start:], marker)
 
-                        def capture(name):
+                        def capture(name, after=None):
                             destination = screenshots / (name + ".ppm")
-                            monitor_command(wire, "screendump", {"filename": str(destination)})
-                            pixels = destination.read_bytes()
-                            if not pixels.startswith(f"P6\n{width} {height}\n".encode()):
-                                raise RuntimeError(f"Unexpected screen format in {destination}")
-                            return hashlib.sha256(pixels).digest()
+
+                            def dump():
+                                monitor_command(wire, "screendump", {"filename": str(destination)})
+                                pixels = destination.read_bytes()
+                                if not pixels.startswith(f"P6\n{width} {height}\n".encode()):
+                                    raise RuntimeError(f"Unexpected screen format in {destination}")
+                                return hashlib.sha256(pixels).digest()
+
+                            if after is None:
+                                return dump()
+                            # Kiwi logs a view change before it draws the frame, and a new
+                            # window animates open. Wait for a steady frame that replaced `after`.
+                            frames = [dump()]
+
+                            def settled():
+                                frames.append(dump())
+                                return frames[-1] != after and frames[-1] == frames[-2]
+
+                            wait_for(process, settled, f"a new steady frame for {name}")
+                            return frames[-1]
 
                         home = capture("kiwi-home")
                         assert "PS/2 mouse ready" in serial(), "Kiwi did not initialize the mouse"
@@ -102,13 +117,14 @@ def verify(package, screenshots, firmware_code, firmware_vars, width, height):
                             {"type": "rel", "data": {"axis": "y", "value": 24}},
                         ]})
                         wait_for(process, lambda: "pointer motion displayed" in serial(), "mouse pointer movement")
-                        if home == capture("kiwi-pointer"):
+                        pointer = capture("kiwi-pointer")
+                        if home == pointer:
                             raise RuntimeError("Mouse motion did not change the framebuffer")
                         key("ret", "selected " + unescape(projects[0]))
                         key("down", "selected " + unescape(projects[1]))
-                        apps = capture("kiwi-apps")
+                        apps = capture("kiwi-apps", after=pointer)
                         key("3", "view privacy")
-                        privacy = capture("kiwi-privacy")
+                        privacy = capture("kiwi-privacy", after=apps)
                         key("esc", "view home")
                         if len({home, apps, privacy}) != 3:
                             raise RuntimeError("Navigation did not change the graphical output")
