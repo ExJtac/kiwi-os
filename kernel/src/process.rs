@@ -502,6 +502,18 @@ extern "C" {
     static kiwi_sender_end: u8;
 }
 
+/// Run one reference task alone. Return the exception that stopped it, or
+/// `None` if it exited or could not start.
+pub fn fault_vector(image: &[u8]) -> Option<u64> {
+    let mut scheduler = Scheduler::new();
+    let id = scheduler.spawn(image)?;
+    scheduler.run();
+    match scheduler.tasks[id].as_ref()?.status {
+        Status::Fault { vector, .. } => Some(vector),
+        _ => None,
+    }
+}
+
 pub fn verify() -> Result<(), &'static str> {
     let mut scheduler = Scheduler::new();
     unsafe {

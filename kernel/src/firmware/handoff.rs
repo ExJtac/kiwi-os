@@ -1,5 +1,5 @@
 //! Transfer memory ownership from UEFI to a 64-bit Kiwi kernel.
-use super::{SystemTable, EFI_SUCCESS};
+use super::{BootServices, SystemTable, EFI_SUCCESS};
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr::{addr_of_mut, read_unaligned};
@@ -63,12 +63,7 @@ impl MemoryMap {
     }
 }
 
-/// Call once with the original UEFI entry arguments. This hands control to the
-/// kernel and keeps the final memory map in storage owned by the loaded image.
-pub unsafe fn exit_boot_services(
-    image: *mut c_void,
-    table: *const c_void,
-) -> Result<MemoryMap, &'static str> {
+unsafe fn boot_services(table: *const c_void) -> Result<*const BootServices, &'static str> {
     if table.is_null() {
         return Err("missing UEFI system table");
     }
@@ -76,48 +71,71 @@ pub unsafe fn exit_boot_services(
     if services.is_null() {
         return Err("missing UEFI boot services");
     }
-    let get_map = unsafe { (*services).get_memory_map };
-    let exit = unsafe { (*services).exit_boot_services };
+    Ok(services)
+}
+
+/// Read the current memory map into the image's boot buffer, and return it
+/// with the key that firmware needs for the handoff.
+unsafe fn read(services: *const BootServices) -> Result<(MemoryMap, usize), &'static str> {
     let buffer = addr_of_mut!(MAP_STORAGE).cast::<u8>();
+    let mut size = MAP_CAPACITY;
+    let mut key = 0;
+    let mut stride = 0;
+    let mut version = 0;
+    let status = unsafe {
+        ((*services).get_memory_map)(
+            &mut size,
+            buffer.cast(),
+            &mut key,
+            &mut stride,
+            &mut version,
+        )
+    };
+    if status == EFI_BUFFER_TOO_SMALL {
+        return Err("UEFI memory map exceeds the 64 KiB boot buffer");
+    }
+    if status != EFI_SUCCESS {
+        return Err("firmware refused to describe memory");
+    }
+    if version != 1
+        || stride < size_of::<MemoryDescriptor>()
+        || size == 0
+        || size > MAP_CAPACITY
+        || size % stride != 0
+    {
+        return Err("unsupported UEFI memory map layout");
+    }
+    let map = MemoryMap {
+        buffer,
+        size,
+        stride,
+    };
+    Ok((map, key))
+}
+
+/// Read the memory map while boot services still run. The next call to this
+/// function or to `exit_boot_services` replaces the map, so the caller must
+/// finish with it first.
+pub unsafe fn memory_map(table: *const c_void) -> Result<MemoryMap, &'static str> {
+    let services = unsafe { boot_services(table) }?;
+    Ok(unsafe { read(services) }?.0)
+}
+
+/// Call once with the original UEFI entry arguments. This hands control to the
+/// kernel and keeps the final memory map in storage owned by the loaded image.
+pub unsafe fn exit_boot_services(
+    image: *mut c_void,
+    table: *const c_void,
+) -> Result<MemoryMap, &'static str> {
+    let services = unsafe { boot_services(table) }?;
+    let exit = unsafe { (*services).exit_boot_services };
 
     // A stale map key permits a retry. Between getting the map and trying the
     // handoff, make no other firmware calls that could modify memory ownership.
     for _ in 0..2 {
-        let mut size = MAP_CAPACITY;
-        let mut key = 0;
-        let mut stride = 0;
-        let mut version = 0;
-        let status = unsafe {
-            get_map(
-                &mut size,
-                buffer.cast(),
-                &mut key,
-                &mut stride,
-                &mut version,
-            )
-        };
-        if status == EFI_BUFFER_TOO_SMALL {
-            return Err("UEFI memory map exceeds the 64 KiB boot buffer");
-        }
-        if status != EFI_SUCCESS {
-            return Err("firmware refused to describe memory");
-        }
-        if version != 1
-            || stride < size_of::<MemoryDescriptor>()
-            || size == 0
-            || size > MAP_CAPACITY
-            || size % stride != 0
-        {
-            return Err("unsupported UEFI memory map layout");
-        }
+        let (map, key) = unsafe { read(services) }?;
         match unsafe { exit(image, key) } {
-            EFI_SUCCESS => {
-                return Ok(MemoryMap {
-                    buffer,
-                    size,
-                    stride,
-                })
-            }
+            EFI_SUCCESS => return Ok(map),
             EFI_INVALID_PARAMETER => continue,
             _ => return Err("firmware refused to hand off control"),
         }

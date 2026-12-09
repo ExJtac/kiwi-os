@@ -4,6 +4,7 @@ use core::arch::{asm, global_asm};
 use core::ptr::{addr_of, addr_of_mut, write_unaligned};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::memory;
 use super::port::write8;
 
 global_asm!(include_str!("interrupts.S"));
@@ -120,11 +121,8 @@ impl Gate {
     }
 }
 
-const STACK_SIZE: usize = 32 * 1024;
-#[repr(align(16))]
-struct Stack([u8; STACK_SIZE]);
-static mut INTERRUPT_STACK: Stack = Stack([0; STACK_SIZE]);
-static mut FAULT_STACK: Stack = Stack([0; STACK_SIZE]);
+/// Pages in the interrupt stack and in the double-fault stack.
+const STACK_PAGES: usize = 8;
 static mut TSS: [u8; 104] = [0; 104];
 static mut GDT: [u64; 7] = [
     0,
@@ -184,14 +182,66 @@ extern "sysv64" {
     fn kiwi_vector_255();
     fn kiwi_load_tables(gdt: *const DescriptorTable, idt: *const DescriptorTable);
     pub fn kiwi_run_user(frame: *const Frame, fp: *const FloatingPoint);
+    fn kiwi_probe_read(address: usize) -> u64;
+    fn kiwi_probe_write(address: usize) -> u64;
+    fn kiwi_probe_execute(address: usize) -> u64;
+    fn kiwi_probe_push(stack: usize) -> u64;
+    /// Continue at `entry(argument)` on a new stack. The old stack is not used again.
+    pub fn kiwi_enter(stack: usize, entry: extern "sysv64" fn(usize) -> !, argument: usize) -> !;
+    static mut kiwi_fixup: u64;
 }
 
-pub fn initialize() {
+const DOUBLE_FAULT: u64 = 8;
+const PAGE_FAULT: u64 = 14;
+/// The vector and error code of the fault that the last probe caused.
+static mut REFUSED: (u64, u64) = (0, 0);
+
+#[derive(Clone, Copy)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+/// Try one kernel-mode access that the page tables must refuse. Return the
+/// page-fault error code, or `None` if the CPU allowed the access.
+///
+/// # Safety
+///
+/// Interrupt tables are loaded and interrupts are masked. For `Execute`, the
+/// address holds a RET instruction if it is mapped at all.
+pub unsafe fn refused(access: Access, address: usize) -> Option<u64> {
+    let allowed = unsafe {
+        match access {
+            Access::Read => kiwi_probe_read(address),
+            Access::Write => kiwi_probe_write(address),
+            Access::Execute => kiwi_probe_execute(address),
+        }
+    };
+    (allowed == 0 && unsafe { REFUSED.0 } == PAGE_FAULT).then_some(unsafe { REFUSED.1 })
+}
+
+/// Push once onto a guarded stack that has no room left. A kernel that
+/// overflows its stack cannot take the page fault on that stack, so the CPU
+/// must raise a double fault on the separate fault stack. Return true if it did.
+///
+/// # Safety
+///
+/// Interrupt tables are loaded and interrupts are masked. `lowest` is the
+/// lowest mapped address of a stack, and the page below it is unmapped.
+pub unsafe fn overflow_caught(lowest: usize) -> bool {
+    unsafe { kiwi_probe_push(lowest) == 0 && REFUSED.0 == DOUBLE_FAULT }
+}
+
+pub fn initialize() -> Result<(), &'static str> {
     disable();
+    // Each stack sits above an unmapped page. Interrupts from user mode use
+    // the first. A double fault uses the second, which stays usable when the
+    // interrupted stack has overflowed.
+    let kernel_stack = memory::guarded_stack(STACK_PAGES)? as u64;
+    let fault_stack = memory::guarded_stack(STACK_PAGES)? as u64;
     unsafe {
         let tss = addr_of_mut!(TSS).cast::<u8>();
-        let kernel_stack = addr_of_mut!(INTERRUPT_STACK.0).cast::<u8>().add(STACK_SIZE) as u64;
-        let fault_stack = addr_of_mut!(FAULT_STACK.0).cast::<u8>().add(STACK_SIZE) as u64;
         write_unaligned(tss.add(4).cast(), kernel_stack);
         write_unaligned(tss.add(36).cast(), fault_stack);
         // No I/O permission bitmap: CPL 3 cannot access hardware ports.
@@ -228,6 +278,7 @@ pub fn initialize() {
         kiwi_load_tables(&gdt, &idt);
     }
     initialize_timer();
+    Ok(())
 }
 
 pub fn disable() {
@@ -291,8 +342,27 @@ extern "sysv64" fn kiwi_dispatch(frame: &mut Frame, fp: &mut FloatingPoint) -> u
     if frame.vector == CLOCK {
         return 1;
     }
+    // A protection probe armed a resume address for the one access it tries.
+    let fixup = unsafe { kiwi_fixup };
+    if matches!(frame.vector, DOUBLE_FAULT | PAGE_FAULT) && fixup != 0 {
+        unsafe {
+            kiwi_fixup = 0;
+            REFUSED = (frame.vector, frame.error);
+        }
+        frame.rip = fixup;
+        return 1;
+    }
+    if matches!(frame.vector, DOUBLE_FAULT | PAGE_FAULT) {
+        let address: usize;
+        unsafe { asm!("mov {}, cr2", out(reg) address, options(nostack, preserves_flags)) };
+        if memory::guards().any(|guard| (guard..guard + memory::PAGE).contains(&address)) {
+            serial::line("Kiwi OS: kernel stack overflow");
+        }
+    }
     serial::write("Kiwi OS: fatal kernel interrupt ");
     serial::decimal(frame.vector);
+    serial::write(", error ");
+    serial::decimal(frame.error);
     serial::write(", RIP ");
     serial::decimal(frame.rip);
     serial::line("");

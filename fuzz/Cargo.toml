@@ -1,0 +1,37 @@
+[package]
+name = "kiwi-fuzz"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Host-side fuzz harness for the Kiwi OS kernel parsers"
+
+# The same pinned versions and options as the kernel, so the package target
+# runs the signature code the kernel runs.
+[dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[build-dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+
+# The kernel's feature names. The kernel sources compiled here test them.
+[features]
+default = ["section1-probe", "linux-pilot", "linux-xedit"]
+section1-probe = []
+privacy-probe = []
+linux-pilot = []
+linux-pilot-probe = ["linux-pilot"]
+linux-xedit = ["linux-pilot"]
+linux-xedit-probe = ["linux-xedit"]
+recovery = []
+installer = []
+installer-interrupt = ["installer"]
+arm-preview = []
+
+# The kernel wraps on overflow in release builds. Here an overflow is a finding.
+[profile.release]
+opt-level = 3
+overflow-checks = true
+debug-assertions = true

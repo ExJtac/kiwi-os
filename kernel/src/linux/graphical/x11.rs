@@ -760,7 +760,8 @@ impl Display {
 
     fn font_names(&mut self, limit: u16) {
         const FONT: &[u8] = b"-misc-fixed-medium-r-normal--13-120-75-75-c-70-iso8859-1";
-        let mut encoded = [0; 56];
+        // One length byte, the name, then padding to whole words.
+        let mut encoded = [0; (1 + FONT.len()).next_multiple_of(4)];
         let mut reply = self.response(0, if limit > 0 { encoded.len() } else { 0 });
         if limit > 0 {
             put16(&mut reply, 8, 1);

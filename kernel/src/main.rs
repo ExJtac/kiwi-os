@@ -38,7 +38,49 @@ use core::panic::PanicInfo;
 pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const c_void) -> usize {
     serial::init();
     serial::line("Kiwi OS: loader started");
-    let screen = unsafe { uefi::framebuffer(system_table) };
+    // Move the kernel before any static holds an address in this image.
+    match unsafe { x86::kaslr::randomize(system_table) } {
+        Ok(copy) => unsafe { copy.enter(start, image, system_table) },
+        Err(message) => {
+            serial::write("Kiwi OS: kernel address not randomized: ");
+            serial::line(message);
+            unsafe { start(image, system_table, 0, 0) }
+        }
+    }
+}
+
+/// Pages in the kernel's own stack: four times the stack UEFI provides.
+const STACK_PAGES: usize = 128;
+
+/// Take the machine from firmware. This runs in the randomized copy of the
+/// kernel when `previous` is the base of the copy that firmware loaded.
+unsafe extern "efiapi" fn start(
+    image: *mut c_void,
+    system_table: *const c_void,
+    previous: usize,
+    source: usize,
+) -> ! {
+    let base = match x86::image::Image::locate() {
+        Ok(image) => image.base,
+        Err(message) => fail(message),
+    };
+    if previous != 0 {
+        let Some(source) = x86::kaslr::Source::from_code(source).filter(|_| base != previous)
+        else {
+            fail("the kernel did not move to its random address");
+        };
+        serial::write("Kiwi OS: kernel address randomized (");
+        serial::write(source.describe());
+        serial::line(")");
+    }
+    // Only lab builds disclose the address.
+    #[cfg(feature = "section1-probe")]
+    {
+        serial::write("Kiwi OS: kernel base ");
+        serial::decimal(base as u64);
+        serial::line("");
+    }
+    let mut screen = unsafe { uefi::framebuffer(system_table) };
     // Firmware enters this image once and supplies a live handle and system table.
     let map = match unsafe { firmware::handoff::exit_boot_services(image, system_table) } {
         Ok(map) => map,
@@ -66,11 +108,34 @@ pub unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *const 
         fail(message);
     }
     serial::line("Kiwi OS: kernel page tables active");
-    x86::interrupts::initialize();
+    if previous != 0 {
+        if let Err(message) = unsafe { x86::memory::retire(previous) } {
+            fail(message);
+        }
+    }
+    // Leave the firmware's stack for one that has an unmapped page below it.
+    let stack = match x86::memory::guarded_stack(STACK_PAGES) {
+        Ok(stack) => stack,
+        Err(message) => fail(message),
+    };
+    let screen = &raw mut screen as usize;
+    unsafe { x86::interrupts::kiwi_enter(stack, kernel, screen) }
+}
+
+/// The kernel after the stack switch. `screen` points at the framebuffer
+/// choice, which stays on the firmware's stack and is read once.
+extern "sysv64" fn kernel(screen: usize) -> ! {
+    let screen = unsafe { (screen as *mut Option<video::FrameBuffer>).read() };
+    if let Err(message) = x86::interrupts::initialize() {
+        fail(message);
+    }
     if let Err(message) = process::verify() {
         fail(message);
     }
     serial::line("Kiwi OS: isolated processes passed timer preemption, IPC and fault recovery");
+    if let Err(message) = x86::protection::verify() {
+        fail(message);
+    }
     x86::interrupts::enable();
     let mut devices = virtio::Devices::discover();
     let mut native_disks = nvme::discover();

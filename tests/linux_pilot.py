@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
+from boot import CPU
 from desktop import OVMF
 from private_apps import ASK, RESULT, privacy_window, unpack, write_documents
 from workspace import open_workspace
@@ -64,7 +65,7 @@ failed:
 def verify(args, work):
     disk = work / "busybox.img"
     unpack(args.package, disk)
-    with open_workspace(work, disk, args.firmware_code, args.firmware_vars, work, cpu="qemu64,+rdrand") as ui:
+    with open_workspace(work, disk, args.firmware_code, args.firmware_vars, work, cpu=CPU) as ui:
         write_documents(ui)
         privacy_window(ui)
 

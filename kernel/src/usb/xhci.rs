@@ -180,7 +180,7 @@ pub struct Controller {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Keyboard,
     Mouse,
 }
@@ -578,7 +578,7 @@ impl Controller {
     }
 }
 
-fn hid_endpoint(descriptor: &[u8]) -> Result<(Kind, u8, u8, u8, u8)> {
+pub(crate) fn hid_endpoint(descriptor: &[u8]) -> Result<(Kind, u8, u8, u8, u8)> {
     let mut rest = descriptor;
     let mut interface = None;
     while rest.len() >= 2 {

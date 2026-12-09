@@ -1,8 +1,15 @@
 //! Own frames reported as conventional memory by UEFI. The 4 GiB identity
 //! window is supervisor-only and covers QEMU RAM, firmware and PCI apertures.
+//! It is data: every page is non-executable except the kernel's own code
+//! section, which is read-only. Page zero is unmapped.
+use super::image::Image;
 use crate::firmware::handoff::MemoryMap;
-use core::arch::{asm, x86_64::__cpuid};
+use core::arch::{
+    asm,
+    x86_64::{__cpuid, __cpuid_count},
+};
 use core::ptr::{addr_of_mut, copy_nonoverlapping, write_bytes};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "linux-pilot")]
 pub mod linux;
@@ -15,8 +22,10 @@ const WRITE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 const UNCACHED: u64 = (1 << 3) | (1 << 4);
+const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+const HUGE_BYTES: usize = 2 * 1024 * 1024;
 const MMIO_WINDOW: usize = 1 << 38;
-const MMIO_REGION: usize = 2 * 1024 * 1024;
+const MMIO_REGION: usize = HUGE_BYTES;
 const MMIO_PDPT: usize = MMIO_WINDOW >> 30;
 const NO_EXECUTE: u64 = 1 << 63;
 pub const USER_ENTRY: u64 = 1 << 39;
@@ -27,6 +36,14 @@ static mut FREE: [u64; FRAME_COUNT / 64] = [0; FRAME_COUNT / 64];
 static mut KERNEL_ROOT: usize = 0;
 static mut KERNEL_DIRECTORY: usize = 0;
 static mut MMIO_USED: usize = 0;
+static mut PROTECTIONS: u64 = 0;
+/// The unmapped page below each guarded kernel stack. Zero marks a free slot.
+static GUARDS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// CR4 bits for the supervisor protections Kiwi turns on when the CPU has them.
+pub const UMIP: u64 = 1 << 11;
+pub const SMEP: u64 = 1 << 20;
+pub const SMAP: u64 = 1 << 21;
 
 pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
     // The reference CPU provides four-level paging and NX. Reject other boot
@@ -40,6 +57,7 @@ pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
     if capabilities.edx & (1 << 20) == 0 || cr4 & (1 << 12) != 0 {
         return Err("Kiwi requires four-level paging with NX");
     }
+    let image = Image::locate()?;
     #[cfg(feature = "linux-pilot")]
     let mut compatibility_pages = [false; linux::BINARY_PAGES];
     for range in map.conventional_ranges() {
@@ -65,11 +83,14 @@ pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
             table(directory)[region] = entry(region_table, PRESENT | WRITE);
             for index in 0..512 {
                 let physical = (region * 512 + index) * 2 * 1024 * 1024;
-                table(region_table)[index] = entry(physical, PRESENT | WRITE | HUGE);
+                table(region_table)[index] = entry(physical, PRESENT | WRITE | HUGE | NO_EXECUTE);
             }
         }
         KERNEL_ROOT = base;
         KERNEL_DIRECTORY = directory;
+        protect_image(&image)?;
+        // A null pointer in the kernel faults. It does not read firmware data.
+        set_pages(0, PAGE, 0)?;
         // The Linux pilot routes SYSCALL through #UD. It does not install a
         // hardware SYSCALL entry point. NX keeps user data non-executable.
         let efer_mask = if cfg!(feature = "linux-pilot") {
@@ -84,13 +105,162 @@ pub fn initialize(map: &MemoryMap) -> Result<(), &'static str> {
         );
         // Remove global mappings. The pilot also keeps FS base changes in the kernel.
         let cr4_disabled = (1 << 7) | (u64::from(cfg!(feature = "linux-pilot")) << 16);
-        asm!("mov cr4, {}", in(reg) cr4 & !cr4_disabled, options(nostack, preserves_flags));
+        let cr4 = cr4 & !cr4_disabled;
+        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
         activate(base);
         let cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nostack, preserves_flags));
         asm!("mov cr0, {}", in(reg) cr0 | (1 << 16), options(nostack, preserves_flags));
+        // Firmware page tables can mark every page user-accessible. Turn on
+        // the supervisor protections only after Kiwi's own tables are live.
+        #[allow(unused_unsafe)]
+        let features = if unsafe { __cpuid(0) }.eax >= 7 {
+            unsafe { __cpuid_count(7, 0) }
+        } else {
+            core::mem::zeroed()
+        };
+        let mut protections = 0;
+        for (present, bit) in [
+            (features.ebx & (1 << 7) != 0, SMEP),
+            (features.ebx & (1 << 20) != 0, SMAP),
+            (features.ecx & (1 << 2) != 0, UMIP),
+        ] {
+            if present {
+                protections |= bit;
+            }
+        }
+        // SMAP honors EFLAGS.AC. The kernel never sets it.
+        asm!("pushfq", "and qword ptr [rsp], {mask}", "popfq", mask = const !(1i32 << 18));
+        asm!("mov cr4, {}", in(reg) cr4 | protections, options(nostack, preserves_flags));
+        PROTECTIONS = protections;
     }
     Ok(())
+}
+
+/// The SMEP, SMAP and UMIP bits this boot enabled in CR4.
+pub fn protections() -> u64 {
+    unsafe { PROTECTIONS }
+}
+
+/// Erase the copy of the kernel that firmware loaded at `base` and give its
+/// frames to the allocator. No copy of the kernel stays at an address that
+/// firmware chose.
+///
+/// # Safety
+///
+/// The kernel runs from another copy and holds no reference to this one.
+pub unsafe fn retire(base: usize) -> Result<(), &'static str> {
+    let size = Image::locate()?.size;
+    if base % PAGE != 0 || base.checked_add(size).is_none_or(|end| end > IDENTITY_END) {
+        return Err("the firmware copy of the kernel is outside the identity map");
+    }
+    unsafe { write_bytes(base as *mut u8, 0, size) };
+    for index in base.max(0x10_0000) / PAGE..(base + size) / PAGE {
+        #[cfg(feature = "linux-pilot")]
+        if linux::ELF_WINDOW.contains(&(index * PAGE)) {
+            continue;
+        }
+        unsafe { set_free(index, true) };
+    }
+    Ok(())
+}
+
+/// Allocate a kernel stack of `pages` pages above one unmapped page, and
+/// return the top of the stack. A stack that overflows then faults. It cannot
+/// overwrite the memory below it.
+pub fn guarded_stack(pages: usize) -> Result<usize, &'static str> {
+    let slot = GUARDS
+        .iter()
+        .find(|guard| guard.load(Ordering::Relaxed) == 0)
+        .ok_or("too many guarded kernel stacks")?;
+    let guard = allocate(pages + 1).ok_or("no memory for a kernel stack")?;
+    unsafe { set_pages(guard, guard + PAGE, 0)? };
+    slot.store(guard, Ordering::Relaxed);
+    Ok(guard + (pages + 1) * PAGE)
+}
+
+/// The address of the unmapped page below each guarded stack.
+pub fn guards() -> impl Iterator<Item = usize> {
+    GUARDS
+        .iter()
+        .map(|guard| guard.load(Ordering::Relaxed))
+        .filter(|guard| *guard != 0)
+}
+
+/// Give the kernel image its section permissions: code is read-only, and
+/// nothing else in the image can execute.
+unsafe fn protect_image(image: &Image) -> Result<(), &'static str> {
+    unsafe { set_pages(image.base, image.base + image.size, PRESENT | NO_EXECUTE)? };
+    for section in image.sections() {
+        let section = section?;
+        let flags = match (section.writable, section.executable) {
+            (true, true) => return Err("the kernel image has a writable code section"),
+            (true, false) => PRESENT | WRITE | NO_EXECUTE,
+            (false, true) => PRESENT,
+            (false, false) => PRESENT | NO_EXECUTE,
+        };
+        unsafe { set_pages(section.start, section.end, flags)? };
+    }
+    Ok(())
+}
+
+/// Replace the identity mapping of whole 4 KiB pages. Zero flags unmap them.
+/// A 2 MiB page that holds the range is first split into 4 KiB pages.
+unsafe fn set_pages(start: usize, end: usize, flags: u64) -> Result<(), &'static str> {
+    for address in (start..end).step_by(PAGE) {
+        unsafe {
+            let regions = table((table(KERNEL_DIRECTORY)[address >> 30] & ADDRESS) as usize);
+            let region = &mut regions[(address >> 21) & 511];
+            if *region & HUGE != 0 {
+                let leaves = allocate(1).ok_or("no frame for a kernel page table")?;
+                let first = *region & ADDRESS;
+                let inherited = *region & !(ADDRESS | HUGE);
+                for (index, leaf) in table(leaves).iter_mut().enumerate() {
+                    *leaf = (first + (index * PAGE) as u64) | inherited;
+                }
+                *region = entry(leaves, PRESENT | WRITE);
+            }
+            let leaf = &mut table((*region & ADDRESS) as usize)[(address >> 12) & 511];
+            *leaf = if flags == 0 { 0 } else { entry(address, flags) };
+            asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+        }
+    }
+    Ok(())
+}
+
+/// Walk the kernel half of the page tables. Return the count of executable
+/// 4 KiB pages and the count that are also writable, which must be zero.
+pub fn audit() -> (usize, usize) {
+    let mut executable = 0;
+    let mut writable_code = 0;
+    let mut count = |leaf: u64, pages: usize| {
+        if leaf & PRESENT != 0 && leaf & NO_EXECUTE == 0 {
+            executable += pages;
+            if leaf & WRITE != 0 {
+                writable_code += pages;
+            }
+        }
+    };
+    unsafe {
+        for directory in table(KERNEL_DIRECTORY)
+            .iter()
+            .filter(|e| **e & PRESENT != 0)
+        {
+            for region in table((directory & ADDRESS) as usize).iter().copied() {
+                if region & PRESENT == 0 {
+                    continue;
+                }
+                if region & HUGE != 0 {
+                    count(region, 512);
+                    continue;
+                }
+                for leaf in table((region & ADDRESS) as usize).iter().copied() {
+                    count(leaf, 1);
+                }
+            }
+        }
+    }
+    (executable, writable_code)
 }
 
 fn entry(address: usize, flags: u64) -> u64 {
@@ -162,7 +332,7 @@ pub fn map_mmio(physical: u64, bytes: usize) -> Option<usize> {
         if directory[MMIO_PDPT] == 0 {
             directory[MMIO_PDPT] = entry(allocate(1)?, PRESENT | WRITE);
         }
-        let mappings = table((directory[MMIO_PDPT] & !0xfff) as usize);
+        let mappings = table((directory[MMIO_PDPT] & ADDRESS) as usize);
         let region = MMIO_USED;
         if region >= mappings.len() {
             return None;

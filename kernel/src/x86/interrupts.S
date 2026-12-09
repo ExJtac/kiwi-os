@@ -69,6 +69,11 @@ EXCEPTION 255
 kiwi_interrupt:
     cld
     push rax
+    # A user task can enter with EFLAGS.AC set, which would suspend SMAP.
+    # CLAC needs SMAP itself, so clear the flag in a way every CPU accepts.
+    pushfq
+    and qword ptr [rsp], -0x40001
+    popfq
     push rcx
     push rdx
     push rbx
@@ -141,7 +146,87 @@ kiwi_return_kernel:
     pop rbp
     ret
 
+# Protection probes. Each arms kiwi_fixup, tries one access to the address in
+# rdi, and returns 1 if the CPU allowed it. kiwi_dispatch resumes a refused
+# access at the armed address, which returns 0.
+.globl kiwi_probe_read
+kiwi_probe_read:
+    lea rax, [rip + 2f]
+    mov [rip + kiwi_fixup], rax
+    mov al, [rdi]
+    mov eax, 1
+    jmp 3f
+2:
+    xor eax, eax
+3:
+    mov qword ptr [rip + kiwi_fixup], 0
+    ret
+
+# The write stores the byte it just read, so a missing protection changes nothing.
+.globl kiwi_probe_write
+kiwi_probe_write:
+    lea rax, [rip + 2f]
+    mov [rip + kiwi_fixup], rax
+    mov al, [rdi]
+    mov [rdi], al
+    mov eax, 1
+    jmp 3f
+2:
+    xor eax, eax
+3:
+    mov qword ptr [rip + kiwi_fixup], 0
+    ret
+
+# The target holds a single RET. A refused call leaves its return address on
+# the stack.
+.globl kiwi_probe_execute
+kiwi_probe_execute:
+    lea rax, [rip + 2f]
+    mov [rip + kiwi_fixup], rax
+    call rdi
+    mov eax, 1
+    jmp 3f
+2:
+    add rsp, 8
+    xor eax, eax
+3:
+    mov qword ptr [rip + kiwi_fixup], 0
+    ret
+
+# The stack in rdi is full: its lowest mapped address. One push crosses into
+# the unmapped page below. The CPU cannot push a page-fault frame there, so
+# it raises a double fault on the fault stack, and kiwi_dispatch resumes here.
+.globl kiwi_probe_push
+kiwi_probe_push:
+    lea rax, [rip + 2f]
+    mov [rip + kiwi_fixup], rax
+    mov rdx, rsp
+    mov rsp, rdi
+    push rax
+    mov rsp, rdx
+    mov eax, 1
+    jmp 3f
+2:
+    mov rsp, rdx
+    xor eax, eax
+3:
+    mov qword ptr [rip + kiwi_fixup], 0
+    ret
+
+# Continue the kernel on a new stack: rdi is its top, rsi the entry point and
+# rdx the entry's argument. The entry never returns.
+.globl kiwi_enter
+kiwi_enter:
+    mov rsp, rdi
+    xor ebp, ebp
+    mov rdi, rdx
+    call rsi
+    ud2
+
 .bss
 .p2align 3
 kiwi_resume_stack:
+    .zero 8
+.globl kiwi_fixup
+kiwi_fixup:
     .zero 8

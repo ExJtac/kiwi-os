@@ -1,19 +1,12 @@
 //! Register only the Kiwi loader and append it to the existing boot order.
 use super::layout::{put32, put64};
-use crate::firmware::{Guid, RuntimeServices, SystemTable};
+use crate::firmware::{self, RuntimeServices, SystemTable, GLOBAL_VARIABLE as GLOBAL};
 use core::ptr;
 
-const GLOBAL: Guid = Guid(
-    0x8be4df61,
-    0x93ca,
-    0x11d2,
-    [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c],
-);
 const NOT_FOUND: usize = 1 << (usize::BITS - 1) | 14;
 const BUFFER_TOO_SMALL: usize = 1 << (usize::BITS - 1) | 5;
 const ATTRIBUTES: u32 = 7; // non-volatile, boot-service and runtime access
 const BOOT_ORDER: [u16; 10] = [66, 111, 111, 116, 79, 114, 100, 101, 114, 0];
-const SECURE_BOOT: [u16; 11] = [83, 101, 99, 117, 114, 101, 66, 111, 111, 116, 0];
 const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 #[derive(Clone, Copy)]
@@ -25,14 +18,10 @@ pub struct Partition {
 }
 
 pub fn secure_boot(system: &SystemTable) -> &'static str {
-    let Some(runtime) = (unsafe { system.runtime_services.as_ref() }) else {
-        return "Secure Boot state unavailable";
-    };
-    let mut value = [0];
-    match read(runtime, &SECURE_BOOT, &mut value) {
-        Ok(Some(1)) if value[0] == 1 => "Secure Boot firmware variable is enabled",
-        Ok(Some(1)) if value[0] == 0 => "Secure Boot firmware variable is disabled",
-        _ => "Secure Boot state unavailable",
+    match firmware::secure_boot(system) {
+        Some(true) => "Secure Boot firmware variable is enabled",
+        Some(false) => "Secure Boot firmware variable is disabled",
+        None => "Secure Boot state unavailable",
     }
 }
 

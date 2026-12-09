@@ -1,5 +1,5 @@
 //! Directly attached USB boot keyboards and relative mice on xHCI.
-mod xhci;
+pub(crate) mod xhci;
 
 use crate::{
     input::Event,
@@ -65,8 +65,13 @@ impl Usb {
         if let Some(key) = self.pending_key() {
             return Some(Event::Key(key));
         }
-        let controller = self.controller.as_mut()?;
-        match controller.poll()? {
+        let report = self.controller.as_mut()?.poll()?;
+        self.report(report)
+    }
+
+    /// Decode one HID report. More keys from the same report come from `poll`.
+    pub(crate) fn report(&mut self, report: xhci::Report) -> Option<Event> {
+        match report {
             xhci::Report::Keyboard(report) => {
                 let keys: [u8; 6] = report[2..8].try_into().unwrap();
                 if keys.iter().any(|key| (1..=3).contains(key)) {

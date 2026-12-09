@@ -3,13 +3,14 @@
 import argparse
 from contextlib import contextmanager
 from pathlib import Path
+import re
 import shutil
 import socket
 import struct
 import subprocess
 import tempfile
 
-from boot import qemu_command, terminate
+from boot import CPU, SILENT_CPU, qemu_command, terminate
 from desktop import OVMF, wait_for
 
 SECTOR = 512
@@ -45,7 +46,7 @@ def flip(disk, offset):
 
 
 @contextmanager
-def guest(work, image, firmware_code, firmware_vars, extra):
+def guest(work, image, firmware_code, firmware_vars, extra, cpu=CPU):
     with tempfile.TemporaryDirectory(prefix="boot-", dir=work) as boot:
         run = Path(boot)
         esp = run / "esp"
@@ -56,7 +57,7 @@ def guest(work, image, firmware_code, firmware_vars, extra):
         shutil.copyfile(firmware_vars, vars_path)
         trace = run / "serial.log"
         errors = run / "qemu.log"
-        command = qemu_command(firmware_code, vars_path, 128, f"fat:ro:{esp}", f"file:{trace}")
+        command = qemu_command(firmware_code, vars_path, 128, f"fat:ro:{esp}", f"file:{trace}", cpu=cpu)
         command.extend(["-vga", "none", *extra])
 
         def output():
@@ -69,6 +70,33 @@ def guest(work, image, firmware_code, firmware_vars, extra):
                 raise RuntimeError(f"{error}\n{output()}\n{errors.read_text(errors='replace')}") from error
             finally:
                 terminate(process)
+
+
+def verify_address(work, image, firmware_code, firmware_vars, standard_image):
+    """The lab build prints the kernel's base. It must move between boots."""
+    randomized = "kernel address randomized (RDRAND)"
+
+    def boot(efi):
+        with guest(work, efi, firmware_code, firmware_vars, []) as (process, output):
+            wait_for(process, lambda: HEADLESS in output(), "serial-only Kiwi boot")
+            text = output()
+            assert randomized in text, f"Missing {randomized}"
+            return re.findall(r"Kiwi OS: kernel base (\d+)\r?\n", text)
+
+    bases = []
+    for _ in range(4):
+        printed = boot(image)
+        assert len(printed) == 1, "The lab build did not print one kernel base"
+        base = int(printed[0])
+        assert base % 4096 == 0 and 0x10_0000 <= base < 1 << 32, f"Invalid kernel base {base:#x}"
+        bases.append(base)
+    # Two of four boots share an address about once in 5,000 runs. Two such
+    # pairs in one run mean the address is not random.
+    assert len(set(bases)) >= 3, f"The kernel base repeated: {[hex(base) for base in bases]}"
+    if standard_image:
+        assert not boot(standard_image), "The standard build disclosed the kernel base"
+    print(f"PASS: kernel ran at {len(set(bases))} different random addresses in 4 boots, "
+          "and only the lab build disclosed them")
 
 
 def verify_storage(work, image, firmware_code, firmware_vars, standard_image):
@@ -151,9 +179,10 @@ def verify_network(work, image, firmware_code, firmware_vars, standard_image):
             "-netdev", f"socket,id=kiwi-lab,udp=127.0.0.1:{port},localaddr=127.0.0.1:{guest_port}",
             "-device", "virtio-net-pci,netdev=kiwi-lab,mac=52:54:00:7a:02:02,disable-modern=on,rombar=0",
         ]
-        with guest(work, image, firmware_code, firmware_vars, device) as (process, output):
+        with guest(work, image, firmware_code, firmware_vars, device, SILENT_CPU) as (process, output):
             request, sender = peer.recvfrom(2048)
-            assert sender == vm_address and request[:14] == bytes([0xFF] * 6) + GUEST_MAC + b"\x08\x06"
+            assert sender == vm_address, f"Datagram from {sender}, not the guest at {vm_address}"
+            assert request[:14] == bytes([0xFF] * 6) + GUEST_MAC + b"\x08\x06", f"Not an ARP request: {request.hex()}"
             assert request[20:22] == b"\x00\x01" and request[22:32] == GUEST_MAC + GUEST_IP
             assert request[38:42] == HOST_IP
             answer = (GUEST_MAC + HOST_MAC + b"\x08\x06\x00\x01\x08\x00\x06\x04\x00\x02"
@@ -172,7 +201,7 @@ def verify_network(work, image, firmware_code, firmware_vars, standard_image):
             wait_for(process, lambda: HEADLESS in output(), "headless network test")
             assert "ARP and IPv4 UDP round trip passed" in output()
         if standard_image:
-            with guest(work, standard_image, firmware_code, firmware_vars, device) as (process, output):
+            with guest(work, standard_image, firmware_code, firmware_vars, device, SILENT_CPU) as (process, output):
                 wait_for(process, lambda: HEADLESS in output(), "standard guest boot with Ethernet")
                 assert "VirtIO Ethernet ready" in output()
                 peer.settimeout(0.5)
@@ -194,6 +223,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="kiwi-section1-") as path:
         work = Path(path)
+        verify_address(work, args.image, args.firmware_code, args.firmware_vars, args.standard_image)
         verify_storage(work, args.image, args.firmware_code, args.firmware_vars, args.standard_image)
         verify_network(work, args.image, args.firmware_code, args.firmware_vars, args.standard_image)
 

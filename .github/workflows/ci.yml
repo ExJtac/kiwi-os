@@ -45,6 +45,24 @@ jobs:
           export KIWI_INSTALL_PAYLOAD="$B/x86_64-unknown-uefi/release/kiwi.efi"
           clippy --target x86_64-unknown-uefi --features installer --bin kiwi-installer
 
+  fuzz:
+    name: Fuzz the kernel parsers
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - name: Format and Clippy for the harness
+        run: |
+          cargo fmt --manifest-path fuzz/Cargo.toml --check
+          CARGO_TARGET_DIR="$B/fuzz" cargo clippy --manifest-path fuzz/Cargo.toml \
+            --release --locked -- -D warnings
+      - name: 200,000 mutated inputs for each parser
+        run: |
+          CARGO_TARGET_DIR="$B/fuzz" cargo run --manifest-path fuzz/Cargo.toml \
+            --release --locked -- --artifacts "$B/fuzz-failures"
+
   desktop:
     name: x86-64 boot, desktop and apps
     runs-on: ubuntu-latest
@@ -118,6 +136,11 @@ jobs:
             --candidate "$image" --candidate-manifest "$recovery/2.manifest" \
             --public-key "$recovery/public.pem" --output "$recovery/kiwi-recovery.efi"
           python3 -B tests/system_integrity.py "$recovery/kiwi-recovery.efi"
+      - name: Secure Boot with an enrolled owner key
+        shell: bash
+        run: |
+          # The owner key is made for this run and enrolled in a copy of the OVMF variables.
+          python3 -B tests/secure_boot.py "$B/x86_64-unknown-uefi/release/kiwi.efi"
 
   installer:
     name: x86-64 installer, USB and NVMe

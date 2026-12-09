@@ -11,7 +11,25 @@ import tempfile
 import time
 
 
-def qemu_command(firmware_code, guest_vars, memory_mib, disk, serial="stdio", *, writable=False, cpu="qemu64"):
+# Every suite boots with the supervisor protections and the random number
+# generator a current PC provides.
+PLAIN_CPU = "qemu64"
+# OVMF starts its network stack only when the CPU offers random numbers. Its
+# IPv6 address check then sends frames before Kiwi runs. A test that reads
+# every frame on the link uses this CPU: the firmware stays silent.
+SILENT_CPU = PLAIN_CPU + ",+smep,+smap,+umip"
+CPU = SILENT_CPU + ",+rdrand"
+SEED_CPU = CPU + ",+rdseed"
+
+
+def entropy_source(cpu):
+    """The source the kernel must name for its random address on this CPU."""
+    if "+rdseed" in cpu:
+        return "RDSEED"
+    return "RDRAND" if "+rdrand" in cpu else "time stamp counter only, weak"
+
+
+def qemu_command(firmware_code, guest_vars, memory_mib, disk, serial="stdio", *, writable=False, cpu=CPU):
     return [
         "qemu-system-x86_64", "-machine", "q35,accel=tcg",
         "-cpu", cpu, "-smp", "1", "-m", str(memory_mib), "-display", "none", "-serial", serial,
@@ -33,7 +51,7 @@ def terminate(process):
             process.wait()
 
 
-def boot(image, firmware_code, firmware_vars, memory_mib):
+def boot(image, firmware_code, firmware_vars, memory_mib, cpu=CPU):
     with tempfile.TemporaryDirectory(prefix="kiwi-boot-") as temporary:
         work = Path(temporary)
         esp = work / "esp"
@@ -42,7 +60,7 @@ def boot(image, firmware_code, firmware_vars, memory_mib):
         shutil.copyfile(image, boot_dir / "BOOTX64.EFI")
         guest_vars = work / "vars.fd"
         shutil.copyfile(firmware_vars, guest_vars)
-        command = qemu_command(firmware_code, guest_vars, memory_mib, f"fat:ro:{esp}")
+        command = qemu_command(firmware_code, guest_vars, memory_mib, f"fat:ro:{esp}", cpu=cpu)
         transcript = bytearray()
         with subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -69,9 +87,15 @@ def boot(image, firmware_code, firmware_vars, memory_mib):
 
     markers = (
         b"Kiwi OS: loader started",
+        f"Kiwi OS: kernel address randomized ({entropy_source(cpu)})\r\n".encode(),
         b"Kiwi OS: firmware boot services exited",
         b"Kiwi OS: kernel page tables active",
         b"Kiwi OS: isolated processes passed timer preemption, IPC and fault recovery",
+        b"Kiwi OS: kernel W^X active: ",
+        b"Kiwi OS: kernel stack guard pages verified",
+        b"Kiwi OS: CPU protections active: SMEP SMAP UMIP\r\n" if "+smep" in cpu
+        else b"Kiwi OS: CPU protections missing: SMEP SMAP UMIP\r\n",
+        b"Kiwi OS: kernel memory protections verified",
         b"Kiwi OS: kernel checkpoint reached",
     )
     positions = [transcript.find(marker) for marker in markers]
@@ -82,7 +106,11 @@ def boot(image, firmware_code, firmware_vars, memory_mib):
     usable_pages = int(pages.group(1))
     if not 0 < usable_pages < memory_mib * 256:
         raise RuntimeError(f"Invalid conventional memory count: {usable_pages}")
-    print(f"PASS: {memory_mib} MiB VM, firmware handoff and isolated processes verified, {usable_pages} conventional pages")
+    if b"qemu-system-x86_64: warning" in transcript:
+        raise RuntimeError(f"QEMU cannot emulate {cpu}\n{transcript[:2000].decode(errors='replace')}")
+    print(f"PASS: {memory_mib} MiB VM on {cpu}, random kernel address, firmware handoff, "
+          f"isolated processes, memory protections and stack guards verified, "
+          f"{usable_pages} conventional pages")
     return usable_pages
 
 
@@ -96,9 +124,12 @@ def main():
         if not path.is_file():
             parser.error(f"Required file is missing: {path}")
     smaller = boot(args.image, args.firmware_code, args.firmware_vars, 128)
-    larger = boot(args.image, args.firmware_code, args.firmware_vars, 512)
+    larger = boot(args.image, args.firmware_code, args.firmware_vars, 512, SEED_CPU)
     if larger <= smaller:
         raise RuntimeError("The kernel did not detect the larger memory configuration")
+    # An older CPU has no SMEP, SMAP, UMIP or random number generator. W^X and
+    # the stack guards must hold there too, and the address still moves.
+    boot(args.image, args.firmware_code, args.firmware_vars, 128, PLAIN_CPU)
 
 
 if __name__ == "__main__":
