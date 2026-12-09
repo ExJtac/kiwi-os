@@ -10,6 +10,36 @@ Attach **Kiwi-OS-x86_64.img** to a disposable x86-64 UEFI virtual machine. The Q
 
 The tagged graphical preview has keyboard input and a firmware-provided framebuffer. The source tree also contains the kernel and virtual hardware work described below.
 
+## Kernel hardening and security testing
+
+The x86-64 kernel defends itself against its own bugs. Each boot tests these defenses and stops if a test fails. On a CPU without SMEP, SMAP or UMIP the boot continues and the boot log says which are missing. [The boot test](../tests/boot.py) checks the log on a current CPU model and on an older one. The [threat model](THREAT-MODEL.md) lists every attacker Kiwi considers, the defense for each one, and the gaps that remain.
+
+- **No page is both writable and executable.** The kernel reads its own PE section table. It maps code read-only and executable, constants read-only, and data writable and non-executable. The 4 GiB identity map is non-executable data. A kernel image with a writable code section stops the boot. Page zero is unmapped.
+- **SMEP, SMAP and UMIP** are enabled when the CPU reports them. Interrupt entry clears `EFLAGS.AC`, so a user task cannot suspend SMAP. At each boot the kernel tries the forbidden write, fetch and read and requires the page fault with the expected error code.
+- **Random kernel address.** The loader copies the kernel to a random page-aligned address below 4 GiB, applies the base relocations and erases the firmware's copy. The number comes from RDSEED, then RDRAND, then the time stamp counter. The boot log names the source and marks the counter as weak. Only the lab build prints the address.
+- **Guarded kernel stacks.** The main stack, the interrupt stack and the fault stack are separate allocations with an unmapped guard page below each one. A stack overflow stops on the fault stack with `kernel stack overflow` and does not write over kernel memory.
+- **Secure Boot.** A pull request test enrolls a throwaway owner key in OVMF and proves that the firmware starts only the owner-signed kernel. See Section 5.
+- **Parser fuzzing.** Every pull request runs 200,000 mutated inputs through each of 13 kernel parsers: network frames, the GPT and file volume, app packages, USB descriptors and reports, PS/2 input, the serial setup console, the install image and journal, saved permissions, spreadsheet files, Linux program headers, X11 requests, text editing, and the kernel's own PE image.
+
+Limits: the kernel keeps an identity map, so the random address hides kernel code and data and not other memory. The frame allocator is predictable. The stable Rust UEFI target has no stack protector, so there are no stack canaries. Kiwi has no IOMMU support and no disk encryption. Secure Boot is proven in OVMF only.
+
+### Fuzz the parsers
+
+The harness in [`fuzz/`](../fuzz) is a host program. It compiles the kernel's own parser source files, unchanged, with small stand-ins for the hardware below them. Overflow checks and debug assertions are on, so an arithmetic overflow that would wrap in the kernel is a finding here.
+
+```sh
+cargo run --manifest-path fuzz/Cargo.toml --release --locked
+cargo run --manifest-path fuzz/Cargo.toml --release --locked -- --list
+cargo run --manifest-path fuzz/Cargo.toml --release --locked -- \
+  --target x11 --iterations 2000000 --seed random
+```
+
+A run is a pure function of its seed. A failure prints the seed, the input in hexadecimal and the reason, and saves the input under `fuzz-failures/`. Run it again with `--target NAME --replay FILE`. The default run takes about one minute.
+
+The engine mutates valid samples and keeps an input when the parser reports a result it has not reported before. It does not measure code coverage. It reports a panic, an overflow, a failed assertion and a parser that stops making progress. Several targets also compare the kernel's answer with a plain reading of the same bytes. Guard pages around the test buffers catch an out-of-bounds write close to a buffer. A silent out-of-bounds access in `unsafe` code that lands in mapped memory is not seen. Device drivers that read registers or DMA memory, the system call handlers and canvas drawing are not fuzzed.
+
+The first finding was in the graphical Linux pilot: an X11 `ListFonts` request overran a kernel buffer by one byte and stopped the kernel. It is fixed, and the X11 target now checks the length of every reply. To test the harness, 14 known bugs were planted in a copy of the kernel, one at a time. The harness found all 14.
+
 ## Section 5 app privacy and offline recovery
 
 Open **Privacy** from the launcher or press **3** from the workspace. Select a local file and run **Document Inspector** or the installed signed app. Kiwi pauses the native x86-64 process and tells you exactly which operation it requested and which file it wants. **Allow once** grants a read-only snapshot for that request. **Always allow** remembers the exact app package and file name on the Kiwi volume. **Block** denies access and remembers the decision when the volume is writable. Enter defaults to Block. Escape blocks this run. **Revoke saved** clears remembered decisions.
@@ -246,7 +276,7 @@ The source build targets one x86-64 CPU in QEMU Q35 with OVMF UEFI. The verified
 
 ## Build and test
 
-Every pull request runs the builds and tests in this section through GitHub Actions in a Debian trixie container, except the optional shared-disk and encrypted-disk checks. See `.github/workflows/ci.yml`. The same workflow requires `cargo fmt --check` and `cargo clippy -- -D warnings` to pass.
+Every pull request runs the builds and tests in this section through GitHub Actions in a Debian trixie container, except the optional shared-disk and encrypted-disk checks. See `.github/workflows/ci.yml`. The same workflow requires `cargo fmt --check` and `cargo clippy -- -D warnings` to pass for the kernel and for the fuzz harness, and runs the harness as described under "Fuzz the parsers". The harness builds for the host and needs a C linker.
 
 Use Rust 1.85.1 or later and add its x86-64 UEFI target. The boot test uses Python 3, QEMU's x86-64 system emulator, and matching OVMF code and variable images. The packager uses `sgdisk` from gdisk and `mformat`, `mmd`, and `mcopy` from mtools.
 
